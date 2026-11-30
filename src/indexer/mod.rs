@@ -34948,6 +34948,10 @@ fn reindex_paths_with_semantic_delta(
             // the next unfinished chunk, not the entire backlog.
             let mut lexical_update_deferred = chunk_outcome.batch_outcome.lexical_update_deferred;
             let chunk_needs_publication = replay_canonical
+                || !chunk_outcome
+                    .batch_outcome
+                    .renamed_conversation_ids
+                    .is_empty()
                 || chunk_outcome.batch_outcome.inserted_conversations > 0
                 || chunk_outcome.batch_outcome.inserted_messages > 0
                 || chunk_outcome.batch_outcome.updated_messages > 0
@@ -35224,6 +35228,20 @@ fn explicit_watch_once_root_unchanged_after_last_index(
     };
     if modified_at_ms > last_indexed_at {
         return Ok(false);
+    }
+    if matches!(kind, ConnectorKind::Codex)
+        && let Some(index) = crate::connectors::native_title::codex_index_path(&root.path)
+    {
+        match index.metadata() {
+            Ok(metadata)
+                if metadata
+                    .modified()
+                    .ok()
+                    .and_then(system_time_to_epoch_millis)
+                    .is_some_and(|modified| modified <= last_indexed_at) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Ok(false),
+        }
     }
     // A database-backed source commits into its -wal (or rollback -journal)
     // without touching the main file, so the main file's mtime alone cannot
@@ -37405,6 +37423,7 @@ fn prepare_conversation_metadata_for_ingest(
     workspace_rewrite_root: Option<&ScanRoot>,
     conv: &mut NormalizedConversation,
 ) {
+    crate::connectors::native_title::enrich(conv);
     inject_provenance(conv, origin);
     canonicalize_claude_external_id(connector_name, conv);
     if let Some(root) = workspace_rewrite_root {
@@ -38401,6 +38420,7 @@ pub mod persist {
         /// All successfully persisted identities, including unchanged replay.
         /// Watch recovery cannot infer this set from inserted/revised counts.
         pub canonical_conversation_ids: BTreeSet<i64>,
+        pub renamed_conversation_ids: BTreeSet<i64>,
         pub inserted_conversations: usize,
         pub inserted_messages: usize,
         pub updated_messages: usize,
@@ -38415,6 +38435,10 @@ pub mod persist {
         fn record_insert_outcome(&mut self, outcome: &InsertOutcome) {
             self.canonical_conversation_ids
                 .insert(outcome.conversation_id);
+            if outcome.title_changed {
+                self.renamed_conversation_ids
+                    .insert(outcome.conversation_id);
+            }
             self.inserted_conversations = self
                 .inserted_conversations
                 .saturating_add(usize::from(outcome.conversation_inserted));
@@ -38456,6 +38480,8 @@ pub mod persist {
         pub(super) fn merge(&mut self, other: Self) {
             self.canonical_conversation_ids
                 .extend(other.canonical_conversation_ids);
+            self.renamed_conversation_ids
+                .extend(other.renamed_conversation_ids);
             self.updated_messages = self.updated_messages.saturating_add(other.updated_messages);
             self.workspace_changes = self
                 .workspace_changes
@@ -39701,10 +39727,12 @@ pub mod persist {
         }
         if rebuild_inline {
             t_index
+                .as_deref_mut()
                 .expect("inline rebuild requires Tantivy writer")
                 .commit()?;
         }
 
+        publish_renamed_conversations(storage, t_index, lexical_strategy, &mut batch_outcome)?;
         Ok(batch_outcome)
     }
 
@@ -40045,6 +40073,7 @@ pub mod persist {
             conversation_inserted: _conversation_inserted,
             inserted_indices,
             updated_indices,
+            title_changed,
             workspace_changed: _,
         } = with_ephemeral_writer(storage, false, "persist_conversation", |writer| {
             let agent = Agent {
@@ -40074,7 +40103,10 @@ pub mod persist {
             .chain(&updated_indices)
             .copied()
             .collect();
-        if !defer_lexical_updates_enabled() && !changed_indices.is_empty() {
+        if !defer_lexical_updates_enabled() && title_changed {
+            t_index.commit()?;
+            replay_canonical_conversation_for_rebuild(storage, t_index, conversation_id)?;
+        } else if !defer_lexical_updates_enabled() && !changed_indices.is_empty() {
             let packet =
                 lexical_packet_for_changed_messages(storage, conversation_id, &changed_indices)?;
             let positional = positional_indices_for_inserted(&packet, &changed_indices);
@@ -40112,6 +40144,7 @@ pub mod persist {
             conversation_inserted: _conversation_inserted,
             inserted_indices,
             updated_indices,
+            title_changed,
             workspace_changed: _,
         } = with_ephemeral_writer(storage, false, "persist_conversation", |writer| {
             let agent = Agent {
@@ -40138,7 +40171,10 @@ pub mod persist {
             .chain(&updated_indices)
             .copied()
             .collect();
-        if !defer_lexical_updates_enabled() && !changed_indices.is_empty() {
+        if !defer_lexical_updates_enabled() && title_changed {
+            t_index.commit()?;
+            replay_canonical_conversation_for_rebuild(storage, t_index, conversation_id)?;
+        } else if !defer_lexical_updates_enabled() && !changed_indices.is_empty() {
             let packet_started = Instant::now();
             let packet =
                 lexical_packet_for_changed_messages(storage, conversation_id, &changed_indices)?;
@@ -40985,6 +41021,7 @@ pub mod persist {
             }
             if rebuild_inline {
                 t_index
+                    .as_deref_mut()
                     .expect("inline rebuild requires Tantivy writer")
                     .commit()?;
             }
@@ -41001,7 +41038,36 @@ pub mod persist {
             }
         }
 
+        publish_renamed_conversations(storage, t_index, lexical_strategy, &mut batch_outcome)?;
         Ok(batch_outcome)
+    }
+
+    fn publish_renamed_conversations(
+        storage: &FrankenStorage,
+        index: Option<&mut TantivyIndex>,
+        strategy: LexicalPopulationStrategy,
+        outcome: &mut PersistBatchOutcome,
+    ) -> Result<()> {
+        if strategy != LexicalPopulationStrategy::IncrementalInline
+            || outcome.renamed_conversation_ids.is_empty()
+            || outcome.lexical_update_deferred
+            || defer_lexical_updates_enabled()
+        {
+            return Ok(());
+        }
+        let index = index.context("title reconciliation requires a lexical writer")?;
+        // Any appended message must be visible before replacing this conversation's documents.
+        index.commit()?;
+        for id in &outcome.renamed_conversation_ids {
+            if let Err(error) = replay_watch_canonical_conversation(storage, index, *id) {
+                if should_defer_incremental_lexical_update_after_error(&error) {
+                    outcome.record_deferred_lexical_update(&error);
+                    break;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn map_role(role: &str) -> MessageRole {
