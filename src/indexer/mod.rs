@@ -17340,6 +17340,7 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
         .find_map(|component| match component {
             ".claude" => Some(&["claude"][..]),
             ".codex" => Some(&["codex"][..]),
+            ".hermes" => Some(&["hermes"][..]),
             ".pi" => Some(&["pi_agent", "pi_durable"][..]),
             ".prime" => Some(&["prime_agent"][..]),
             ".omp" | "omp" => Some(&["omp"][..]),
@@ -32711,6 +32712,25 @@ fn is_database_watch_path(kind: ConnectorKind, path: &Path) -> bool {
             && path.extension().is_some_and(|extension| extension == "db"))
 }
 
+/// A generic SQLite file under a shared watch root is not necessarily Shelley.
+fn explicit_shelley_has_schema(path: &Path) -> bool {
+    use crate::franken_sync::compat::{ConnectionExt, OpenFlags, RowExt, open_with_flags};
+
+    let Ok(conn) = open_with_flags(
+        path.to_string_lossy().as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return false;
+    };
+    conn.query_row_map(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('migrations', 'conversations', 'messages')",
+        &[],
+        |row| row.get_typed::<i64>(0),
+    )
+    .is_ok_and(|count| count == 3)
+}
+
 /// Shelley and Devin take an explicit file root as their database and fail the
 /// whole scan on anything else. So `--watch-once <file>` under a directory root
 /// hands them the file only when it is a SQLite database. An unhinted Codex
@@ -36900,6 +36920,17 @@ fn classify_paths(
             {
                 if let Some(hinted_kind) = hinted_kind
                     && *kind != hinted_kind
+                {
+                    continue;
+                }
+                if prefer_explicit_paths
+                    && *kind == ConnectorKind::Shelley
+                    && p.is_file()
+                    && !explicit_shelley_has_schema(if is_database_watch_root(*kind, root) {
+                        match_root_path
+                    } else {
+                        p
+                    })
                 {
                     continue;
                 }
@@ -69160,10 +69191,24 @@ c.close()
         // An unhinted rollout under a shared root reaches Codex only; Shelley
         // and Devin would open it as their database and fail the run (GH #524).
         assert_eq!(kinds(&rollout, true), vec![ConnectorKind::Codex]);
-        // A SQLite file under the same root still reaches them.
+        // A generic SQLite header is insufficient to admit the Shelley connector.
         let database_kinds = kinds(&database, true);
-        assert!(database_kinds.contains(&ConnectorKind::Shelley));
+        assert!(!database_kinds.contains(&ConnectorKind::Shelley));
         assert!(database_kinds.contains(&ConnectorKind::Devin));
+        let hermes = root.join("state.db");
+        let shelley = root.join("shelley.db");
+        for (path, schema) in [
+            (&hermes, "CREATE TABLE sessions(id); CREATE TABLE messages(session_id);"),
+            (
+                &shelley,
+                "CREATE TABLE migrations(migration_name); CREATE TABLE conversations(id); CREATE TABLE messages(conversation_id);",
+            ),
+        ] {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(schema).unwrap();
+        }
+        assert!(!kinds(&hermes, true).contains(&ConnectorKind::Shelley));
+        assert!(kinds(&shelley, true).contains(&ConnectorKind::Shelley));
         // A live watch event keeps scanning the configured root for every kind.
         assert_eq!(kinds(&rollout, false).len(), 3);
     }
