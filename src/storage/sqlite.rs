@@ -9210,7 +9210,10 @@ fn collect_new_messages_for_existing_conversation<'a>(
         }
 
         let incoming_replay = replay_fingerprint_from_merge(&incoming_fingerprint);
-        if !source_prefix_packet(conv) && existing_replay_fingerprints.contains(&incoming_replay) {
+        if conv.agent_slug != "hermes"
+            && !source_prefix_packet(conv)
+            && existing_replay_fingerprints.contains(&incoming_replay)
+        {
             tracing::debug!(
                 conversation_id,
                 idx = msg.idx,
@@ -16020,7 +16023,7 @@ impl FrankenStorage {
                 continue;
             }
             let incoming_replay = message_replay_fingerprint(msg);
-            if conv.agent_slug != "grok_bot"
+            if !matches!(conv.agent_slug.as_str(), "grok_bot" | "hermes")
                 && !source_prefix_packet(conv)
                 && pending_replay_fingerprints.contains(&incoming_replay)
             {
@@ -16176,7 +16179,7 @@ impl FrankenStorage {
             }
 
             let incoming_replay = message_replay_fingerprint(msg);
-            if conv.agent_slug != "grok_bot"
+            if !matches!(conv.agent_slug.as_str(), "grok_bot" | "hermes")
                 && !source_prefix_packet(conv)
                 && pending_replay_fingerprints.contains(&incoming_replay)
             {
@@ -19392,7 +19395,8 @@ impl FrankenStorage {
                         for msg in &conv.messages {
                             let incoming_replay = message_replay_fingerprint(msg);
                             if pending_messages.contains_key(&msg.idx)
-                                || (!native_messages_are_reconciled(conv)
+                                || (conv.agent_slug != "hermes"
+                                    && !native_messages_are_reconciled(conv)
                                     && !source_prefix_packet(conv)
                                     && pending_replay_fingerprints.contains(&incoming_replay))
                             {
@@ -42418,6 +42422,46 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             language: Some("text".into()),
             snippet_text: Some("second snippet".into()),
         });
+    }
+
+    #[test]
+    fn hermes_preserves_identical_messages_at_distinct_positions() {
+        for route in 0..3 {
+            for ingest_prefix in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let storage = FrankenStorage::open(&dir.path().join("hermes.db")).unwrap();
+                let agent = storage
+                    .ensure_agent(&Agent {
+                        id: None,
+                        slug: "hermes".into(),
+                        name: "Hermes".into(),
+                        version: None,
+                        kind: AgentKind::Cli,
+                    })
+                    .unwrap();
+                let mut conv = gh423_storage_snapshot();
+                conv.agent_slug = "hermes".into();
+                conv.external_id = Some("synthetic-hermes".into());
+                conv.source_path = PathBuf::from("/synthetic/hermes/state.db");
+                conv.metadata_json = serde_json::json!({});
+                for message in &mut conv.messages {
+                    message.extra_json = serde_json::json!({});
+                    message.snippets.clear();
+                }
+                if ingest_prefix {
+                    let mut prefix = conv.clone();
+                    prefix.messages.truncate(1);
+                    let first = gh423_persist(&storage, agent, &prefix, route).unwrap();
+                    assert_eq!(first.inserted_indices, vec![0]);
+                }
+                let complete = gh423_persist(&storage, agent, &conv, route).unwrap();
+                let expected = if ingest_prefix { vec![1, 2] } else { vec![0, 1, 2] };
+                assert_eq!(complete.inserted_indices, expected);
+                let repeat = gh423_persist(&storage, agent, &conv, route).unwrap();
+                assert!(repeat.inserted_indices.is_empty());
+                assert_eq!(repeat.conversation_id, complete.conversation_id);
+            }
+        }
     }
 
     fn gh423_persist(
