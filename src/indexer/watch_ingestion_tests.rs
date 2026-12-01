@@ -207,6 +207,100 @@ fn search_ids_for_query(fixture: &Fixture, query: &Query) -> Result<BTreeSet<Str
 
 #[test]
 #[serial]
+fn native_title_refresh_publishes_without_replacing_canonical_messages() -> Result<()> {
+    const ID: &str = "12345678-1234-1234-1234-123456789abc";
+    const OTHER: &str = "abcdef01-1234-1234-1234-123456789abc";
+    for kind in [ConnectorKind::Codex, ConnectorKind::Claude] {
+        let fixture = Fixture::new(kind)?;
+        let transcript = fixture.source(ID, "originaltitleprobe")?;
+        let handles = Handles::open(&fixture)?;
+        assert_eq!(handles.scan(&fixture, true)?.0.published_conversations, 1);
+        let rows = canonical_rows(&handles)?;
+        assert_eq!(rows.len(), 1);
+        let title_hits = |term: &str| {
+            let fields = crate::search::quill_bridge::QuillCassFields::compiled();
+            let query = Query::term(vec![QueryField::new(fields.title, 1.0)], term.to_owned());
+            search_ids_for_query(&fixture, &query)
+        };
+        let original = title_hits("originaltitleprobe")?;
+        assert_eq!(original.len(), 1);
+        assert_eq!(handles.scan(&fixture, false)?.0.indexed, 0);
+
+        let outcome = match kind {
+            ConnectorKind::Codex => {
+                let index = fixture
+                    .root
+                    .path
+                    .parent()
+                    .unwrap()
+                    .join("session_index.jsonl");
+                let mut file = File::create(&index)?;
+                for (id, title, updated_at) in [
+                    (ID, "renamedtitleprobe", "2025-10-02T00:00:00Z"),
+                    (ID, "staletitleprobe", "2025-10-01T00:00:00Z"),
+                    (OTHER, "foreigntitleprobe", "2025-10-03T00:00:00Z"),
+                ] {
+                    writeln!(
+                        file,
+                        "{}",
+                        serde_json::json!({
+                            "id": id, "thread_name": title, "updated_at": updated_at,
+                        })
+                    )?;
+                }
+                drop(file);
+                reindex_paths_with_semantic_delta(
+                    &fixture.options,
+                    vec![index],
+                    &fixture.roots(),
+                    &handles.state,
+                    &handles.storage,
+                    &handles.index,
+                    &fixture.index_path,
+                    false,
+                    None,
+                    &ActiveSessionSourceFilter::with_recent_write_window_for_test(None),
+                )?
+            }
+            ConnectorKind::Claude => {
+                let mut file = OpenOptions::new().append(true).open(&transcript)?;
+                for record in [
+                    serde_json::json!({"type":"custom-title","sessionId":ID,"customTitle":"renamedtitleprobe"}),
+                    serde_json::json!({"type":"custom-title","sessionId":OTHER,"customTitle":"foreigntitleprobe"}),
+                    serde_json::json!({"type":"ai-title","title":"staletitleprobe"}),
+                ] {
+                    writeln!(file, "{record}")?;
+                }
+                file.set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_001))?;
+                drop(file);
+                handles.scan(&fixture, false)?.0
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(outcome.published_conversations, 1);
+        assert_eq!(canonical_rows(&handles)?, rows);
+        assert_eq!(title_hits("renamedtitleprobe")?, original);
+        assert!(title_hits("originaltitleprobe")?.is_empty());
+        assert!(title_hits("foreigntitleprobe")?.is_empty());
+        assert!(title_hits("staletitleprobe")?.is_empty());
+        let storage = handles.storage.lock().unwrap();
+        let conversations = storage.list_conversations(10, 0)?;
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].title.as_deref(), Some("renamedtitleprobe"));
+        assert_eq!(conversations[0].source_path, transcript);
+        assert_eq!(
+            conversations[0].metadata_json["cass"]["origin"]["source_id"],
+            "local"
+        );
+        drop(storage);
+        assert_eq!(handles.scan(&fixture, false)?.0.indexed, 0);
+        handles.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn gh538_body_probe_distinguishes_inherited_title_from_message_content() -> Result<()> {
     let fixture = Fixture::new(ConnectorKind::Codex)?;
     let path = fixture.source("oracle", "contentprobeoriginalgh538")?;

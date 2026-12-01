@@ -1122,6 +1122,7 @@ struct CanonicalMutationCounts {
     inserted_conversations: usize,
     inserted_messages: usize,
     updated_messages: usize,
+    renamed_conversations: usize,
 }
 
 impl CanonicalMutationCounts {
@@ -1134,11 +1135,17 @@ impl CanonicalMutationCounts {
                 .inserted_messages
                 .saturating_add(other.inserted_messages),
             updated_messages: self.updated_messages.saturating_add(other.updated_messages),
+            renamed_conversations: self
+                .renamed_conversations
+                .saturating_add(other.renamed_conversations),
         }
     }
 
     fn changed(self) -> bool {
-        self.inserted_conversations > 0 || self.inserted_messages > 0 || self.updated_messages > 0
+        self.inserted_conversations > 0
+            || self.inserted_messages > 0
+            || self.updated_messages > 0
+            || self.renamed_conversations > 0
     }
 }
 
@@ -15601,6 +15608,12 @@ fn source_ledger_matches_with_contract(
     if saved["raw_capture_pending"] == true && crate::raw_mirror::capture_enabled() {
         return false;
     }
+    if let Some(path) = crate::connectors::native_title::codex_title_dependency(source)
+        && !source_file_observation(&path)
+            .is_some_and(|current| saved.get("codex_title_index") == Some(&current))
+    {
+        return false;
+    }
     let mut verified_observation = None;
     let prefix = match crate::connectors::codex::observation_receipt(&saved) {
         Ok(prefix) => prefix,
@@ -15925,6 +15938,7 @@ fn scan_with_durable_source_boundaries(
     } else {
         Default::default()
     };
+    let title_index_before = std::cell::RefCell::new(None);
     let flush_error = std::cell::RefCell::new(None);
     let source_failures = std::cell::RefCell::new(
         crate::connectors::codex::SourceAdmissionFailures::default(),
@@ -16005,10 +16019,16 @@ fn scan_with_durable_source_boundaries(
                 .borrow_mut()
                 .reused_sources
                 .push(source.source_path.clone());
-        } else if source.origin.is_remote() {
-            uncompleted_remote_sources
-                .borrow_mut()
-                .insert(completion_key(source));
+        } else {
+            *title_index_before.borrow_mut() =
+                crate::connectors::native_title::codex_title_dependency(source)
+                    .as_deref()
+                    .and_then(source_file_observation);
+            if source.origin.is_remote() {
+                uncompleted_remote_sources
+                    .borrow_mut()
+                    .insert(completion_key(source));
+            }
         }
         !skip
     };
@@ -16063,6 +16083,9 @@ fn scan_with_durable_source_boundaries(
             serde_json::json!({"primary": primary, "dependencies": dependencies,
                 "producer_contract": producer_contract})
         };
+        if let Some(before) = title_index_before.borrow_mut().take() {
+            observation["codex_title_index"] = before;
+        }
         // Preserve the parser's overlap proof, including for unchanged prefix
         // sources. A successful archive commit alone cannot certify raw capture.
         if std::iter::once(&completion.source)
@@ -31645,6 +31668,7 @@ fn ingest_batch_detailed_with_source_completion(
             inserted_conversations: batch_outcome.inserted_conversations,
             inserted_messages: batch_outcome.inserted_messages,
             updated_messages: batch_outcome.updated_messages,
+            renamed_conversations: batch_outcome.renamed_conversation_ids.len(),
         },
         quarantined_conversations: 0,
         lexical_update_deferred: batch_outcome.lexical_update_deferred,
@@ -35870,6 +35894,18 @@ fn refresh_watch_root_registrations<W: Watcher>(
         let target = targets.entry(watch_path.to_path_buf()).or_default();
         target.recursive |= !database_file;
         target.sources.insert(root.path.clone());
+        if *kind == ConnectorKind::Codex
+            && let Some(index) = crate::connectors::native_title::codex_index_path(&root.path)
+            && let Some(parent) = index.parent()
+        {
+            // The title index sits beside sessions/ and can be replaced or
+            // created after startup. Watch its parent without widening the scan.
+            targets
+                .entry(parent.to_path_buf())
+                .or_default()
+                .sources
+                .insert(root.path.clone());
+        }
     }
     let mut native_targets: BTreeMap<PathBuf, WatchRootTarget> = BTreeMap::new();
     for (path, target) in targets {
@@ -38298,6 +38334,10 @@ fn reindex_paths_with_semantic_delta(
             // the next unfinished chunk, not the entire backlog.
             let mut lexical_update_deferred = chunk_outcome.batch_outcome.lexical_update_deferred;
             let chunk_needs_publication = replay_canonical
+                || !chunk_outcome
+                    .batch_outcome
+                    .renamed_conversation_ids
+                    .is_empty()
                 || chunk_outcome.batch_outcome.inserted_conversations > 0
                 || chunk_outcome.batch_outcome.inserted_messages > 0
                 || chunk_outcome.batch_outcome.updated_messages > 0
@@ -40888,6 +40928,39 @@ fn classify_paths(
         .collect();
 
     for requested in paths {
+        if !prefer_explicit_paths
+            && requested
+                .file_name()
+                .is_some_and(|name| name == "session_index.jsonl")
+        {
+            for (kind, root) in roots {
+                if *kind != ConnectorKind::Codex {
+                    continue;
+                }
+                let Some(index) = crate::connectors::native_title::codex_index_path(&root.path)
+                else {
+                    continue;
+                };
+                let canonical_parent = index
+                    .parent()
+                    .and_then(|parent| dunce::canonicalize(parent).ok());
+                if index == requested
+                    || canonical_parent
+                        .is_some_and(|parent| parent.join("session_index.jsonl") == requested)
+                {
+                    let key = (
+                        *kind,
+                        root.origin.kind,
+                        root.origin.source_id.clone(),
+                        root.origin.host.clone(),
+                        root.path.clone(),
+                    );
+                    batch_map
+                        .entry(key)
+                        .or_insert_with(|| (root.clone(), None, None));
+                }
+            }
+        }
         let hinted_kind = prefer_explicit_paths
             .then(|| explicit_watch_once_connector_hint(&requested))
             .flatten();
@@ -41562,6 +41635,7 @@ fn prepare_conversation_metadata_for_ingest(
     workspace_rewrite_root: Option<&ScanRoot>,
     conv: &mut NormalizedConversation,
 ) {
+    crate::connectors::native_title::enrich(conv);
     inject_provenance(conv, origin);
     canonicalize_claude_external_id(connector_name, conv);
     if let Some(root) = workspace_rewrite_root {
@@ -42707,6 +42781,7 @@ pub mod persist {
         /// All successfully persisted identities, including unchanged replay.
         /// Watch recovery cannot infer this set from inserted/revised counts.
         pub canonical_conversation_ids: BTreeSet<i64>,
+        pub renamed_conversation_ids: BTreeSet<i64>,
         pub(super) opencode_sqlite_coverage: OpenCodeSqliteScanCoverage,
         pub inserted_conversations: usize,
         pub inserted_messages: usize,
@@ -42722,6 +42797,10 @@ pub mod persist {
         fn record_insert_outcome(&mut self, outcome: &InsertOutcome) {
             self.canonical_conversation_ids
                 .insert(outcome.conversation_id);
+            if outcome.title_changed {
+                self.renamed_conversation_ids
+                    .insert(outcome.conversation_id);
+            }
             self.inserted_conversations = self
                 .inserted_conversations
                 .saturating_add(usize::from(outcome.conversation_inserted));
@@ -42775,6 +42854,8 @@ pub mod persist {
         pub(super) fn merge(&mut self, other: Self) {
             self.canonical_conversation_ids
                 .extend(other.canonical_conversation_ids);
+            self.renamed_conversation_ids
+                .extend(other.renamed_conversation_ids);
             self.opencode_sqlite_coverage
                 .merge(other.opencode_sqlite_coverage);
             self.updated_messages = self.updated_messages.saturating_add(other.updated_messages);
@@ -44040,10 +44121,12 @@ pub mod persist {
         }
         if rebuild_inline {
             t_index
+                .as_deref_mut()
                 .expect("inline rebuild requires Tantivy writer")
                 .commit()?;
         }
 
+        publish_renamed_conversations(storage, t_index, lexical_strategy, &mut batch_outcome)?;
         Ok(batch_outcome)
     }
 
@@ -44382,6 +44465,7 @@ pub mod persist {
             conversation_inserted: _conversation_inserted,
             inserted_indices,
             updated_indices,
+            title_changed,
             workspace_changed: _,
         } = with_ephemeral_writer(storage, false, "persist_conversation", |writer| {
             let agent = Agent {
@@ -44411,7 +44495,10 @@ pub mod persist {
             .chain(&updated_indices)
             .copied()
             .collect();
-        if !defer_lexical_updates_enabled() && !changed_indices.is_empty() {
+        if !defer_lexical_updates_enabled() && title_changed {
+            t_index.commit()?;
+            replay_canonical_conversation_for_rebuild(storage, t_index, conversation_id)?;
+        } else if !defer_lexical_updates_enabled() && !changed_indices.is_empty() {
             let packet =
                 lexical_packet_for_changed_messages(storage, conversation_id, &changed_indices)?;
             let positional = positional_indices_for_inserted(&packet, &changed_indices);
@@ -44445,6 +44532,7 @@ pub mod persist {
             conversation_inserted: _conversation_inserted,
             inserted_indices,
             updated_indices,
+            title_changed,
             workspace_changed: _,
         } = with_ephemeral_writer(storage, false, "persist_conversation", |writer| {
             let agent = Agent {
@@ -44471,7 +44559,10 @@ pub mod persist {
             .chain(&updated_indices)
             .copied()
             .collect();
-        if !defer_lexical_updates_enabled() && !changed_indices.is_empty() {
+        if !defer_lexical_updates_enabled() && title_changed {
+            t_index.commit()?;
+            replay_canonical_conversation_for_rebuild(storage, t_index, conversation_id)?;
+        } else if !defer_lexical_updates_enabled() && !changed_indices.is_empty() {
             let packet_started = Instant::now();
             let packet =
                 lexical_packet_for_changed_messages(storage, conversation_id, &changed_indices)?;
@@ -45437,6 +45528,7 @@ pub mod persist {
             }
             if rebuild_inline {
                 t_index
+                    .as_deref_mut()
                     .expect("inline rebuild requires Tantivy writer")
                     .commit()?;
             }
@@ -45453,7 +45545,36 @@ pub mod persist {
             }
         }
 
+        publish_renamed_conversations(storage, t_index, lexical_strategy, &mut batch_outcome)?;
         Ok(batch_outcome)
+    }
+
+    fn publish_renamed_conversations(
+        storage: &FrankenStorage,
+        index: Option<&mut TantivyIndex>,
+        strategy: LexicalPopulationStrategy,
+        outcome: &mut PersistBatchOutcome,
+    ) -> Result<()> {
+        if strategy != LexicalPopulationStrategy::IncrementalInline
+            || outcome.renamed_conversation_ids.is_empty()
+            || outcome.lexical_update_deferred
+            || defer_lexical_updates_enabled()
+        {
+            return Ok(());
+        }
+        let index = index.context("title reconciliation requires a lexical writer")?;
+        // Any appended message must be visible before replacing this conversation's documents.
+        index.commit()?;
+        for id in &outcome.renamed_conversation_ids {
+            if let Err(error) = replay_watch_canonical_conversation(storage, index, *id) {
+                if should_defer_incremental_lexical_update_after_error(&error) {
+                    outcome.record_deferred_lexical_update(&error);
+                    break;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn map_role(role: &str) -> MessageRole {
@@ -63272,6 +63393,7 @@ mod tests {
                 inserted_conversations: 1,
                 inserted_messages: 2,
                 updated_messages: 0,
+                renamed_conversations: 0,
             }
         );
         assert_eq!(conversation_count, 1);
@@ -64949,6 +65071,7 @@ mod tests {
                 inserted_conversations: expected_conversations as usize,
                 inserted_messages: expected_messages as usize,
                 updated_messages: 0,
+                renamed_conversations: 0,
             }
         );
         assert_eq!(
@@ -65688,6 +65811,7 @@ mod tests {
                 inserted_conversations: 1,
                 inserted_messages: 1,
                 updated_messages: 0,
+                renamed_conversations: 0,
             },
             "streaming configured scan roots",
         )?;
@@ -66076,6 +66200,7 @@ mod tests {
                 inserted_conversations: 1,
                 inserted_messages: 1,
                 updated_messages: 0,
+                renamed_conversations: 0,
             },
             "batch configured scan roots",
         )?;
@@ -66411,6 +66536,7 @@ mod tests {
                 inserted_conversations: 1,
                 inserted_messages: 2,
                 updated_messages: 0,
+                renamed_conversations: 0,
             }
         );
         assert_eq!(conversation_count, 1);
@@ -86225,10 +86351,17 @@ c.close()
             inserted_conversations: 0,
             inserted_messages: 0,
             updated_messages: 1,
+            renamed_conversations: 0,
         };
 
         assert!(revised_messages.changed());
         assert_eq!(unchanged.accumulate(revised_messages), revised_messages);
+        let renamed = CanonicalMutationCounts {
+            renamed_conversations: 1,
+            ..Default::default()
+        };
+        assert!(renamed.changed());
+        assert_eq!(unchanged.accumulate(renamed), renamed);
         assert!(should_redrive_final_lexical_checkpoint_refresh_after_pre_scan_repair(true, true));
         assert!(
             !should_redrive_final_lexical_checkpoint_refresh_after_pre_scan_repair(true, false)
@@ -86389,6 +86522,7 @@ c.close()
             inserted_conversations: 0,
             inserted_messages: 1,
             updated_messages: 0,
+            renamed_conversations: 0,
         };
 
         assert!(should_skip_noop_final_lexical_checkpoint_refresh(
@@ -86594,6 +86728,7 @@ c.close()
                 inserted_conversations: 1,
                 inserted_messages: 0,
                 updated_messages: 0,
+                renamed_conversations: 0,
             },
             None,
         ));
@@ -87125,6 +87260,7 @@ c.close()
                 inserted_conversations: 1,
                 inserted_messages: 0,
                 updated_messages: 0,
+                renamed_conversations: 0,
             },
             Some(42),
         ));

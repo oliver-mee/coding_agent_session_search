@@ -282,6 +282,7 @@ pub mod grok;
 pub mod hermes;
 pub mod kimi;
 pub mod muse;
+pub(crate) mod native_title;
 pub mod omp;
 pub mod openclaw;
 pub mod opencode;

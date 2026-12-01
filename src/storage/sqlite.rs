@@ -8320,6 +8320,7 @@ pub struct InsertOutcome {
     /// Existing messages need new derived workspace associations or titles,
     /// not reinsertion. Provider metadata alone does not set this flag.
     pub workspace_changed: bool,
+    pub title_changed: bool,
 }
 
 /// A completed source observation committed with its final canonical batch.
@@ -8808,6 +8809,51 @@ fn franken_reconcile_provider_workspace(
         }
     }
     Ok(previous_workspace != workspace_id)
+}
+
+fn franken_reconcile_native_title(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    conv: &Conversation,
+) -> Result<bool> {
+    use crate::connectors::native_title::REVISION_KEY;
+
+    let (Some(title), Some(revision)) = (
+        conv.title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty()),
+        conv.metadata_json
+            .get(REVISION_KEY)
+            .and_then(serde_json::Value::as_i64),
+    ) else {
+        return Ok(false);
+    };
+    if conv.external_id.is_none() || !matches!(conv.agent_slug.as_str(), "claude_code" | "codex") {
+        return Ok(false);
+    }
+    let (source, previous, mut metadata): (String, Option<String>, serde_json::Value) = tx.query_row_map(
+        "SELECT source_path, title, metadata_json, metadata_bin FROM conversations WHERE id = ?1",
+        fparams![conversation_id],
+        |row| Ok((row.get_typed(0)?, row.get_typed(1)?, franken_read_metadata_compat(row, 2, 3))),
+    )?;
+    if !crate::stored_path_identity_matches(&source, &conv.source_path)
+        || metadata
+            .get(REVISION_KEY)
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|old| revision <= old)
+    {
+        return Ok(false);
+    }
+    let Some(object) = metadata.as_object_mut() else {
+        return Ok(false);
+    };
+    object.insert(REVISION_KEY.into(), revision.into());
+    let (json, binary) = franken_metadata_insert_payload(&metadata)?;
+    tx.execute_compat(
+        "UPDATE conversations SET title = ?1, metadata_json = ?2, metadata_bin = ?3 WHERE id = ?4",
+        fparams![title, json.as_deref(), binary.as_deref(), conversation_id],
+    )?;
+    Ok(previous.as_deref() != Some(title))
 }
 
 fn shelley_metadata_is_authoritative(conv: &Conversation) -> bool {
@@ -15861,6 +15907,7 @@ impl FrankenStorage {
                 conv,
             )?;
             franken_reassociate_provider_analytics_workspace(&tx, existing.id, conv)?;
+            outcome.title_changed = franken_reconcile_native_title(&tx, existing.id, conv)?;
             tx.commit()?;
             return Ok(outcome);
         }
@@ -15990,6 +16037,7 @@ impl FrankenStorage {
                     conv,
                 )?;
                 franken_reassociate_provider_analytics_workspace(&tx, existing_id, conv)?;
+                let title_changed = franken_reconcile_native_title(&tx, existing_id, conv)?;
                 tx.commit()?;
                 return Ok(InsertOutcome {
                     conversation_id: existing_id,
@@ -15997,6 +16045,7 @@ impl FrankenStorage {
                     inserted_indices,
                     updated_indices: Vec::new(),
                     workspace_changed,
+                    title_changed,
                 });
             }
         };
@@ -16098,6 +16147,7 @@ impl FrankenStorage {
             inserted_indices,
             updated_indices: Vec::new(),
             workspace_changed: false,
+            title_changed: false,
         })
     }
 
@@ -16285,6 +16335,7 @@ impl FrankenStorage {
             inserted_indices,
             updated_indices: Vec::new(),
             workspace_changed: false,
+            title_changed: false,
         })
     }
 
@@ -16509,6 +16560,7 @@ impl FrankenStorage {
             inserted_indices,
             updated_indices: Vec::new(),
             workspace_changed: false,
+            title_changed: false,
         })
     }
 
@@ -16675,6 +16727,7 @@ impl FrankenStorage {
             inserted_indices,
             updated_indices: Vec::new(),
             workspace_changed: false,
+            title_changed: false,
         })
     }
 
@@ -19728,6 +19781,8 @@ impl FrankenStorage {
                 conversation_inserted: session_count_delta > 0,
                 inserted_indices,
                 updated_indices,
+                title_changed: session_count_delta == 0
+                    && franken_reconcile_native_title(&tx, conv_id, normalized_conv.as_ref())?,
                 // The packet as received, not `conv`: for an existing Codebuff
                 // chat that carries the canonical source path, title and
                 // workspace so its FTS rows stay canonical, which would hide
@@ -42829,6 +42884,75 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             matches.is_empty(),
             "buffered intermediate FTS must not survive"
         );
+    }
+
+    #[test]
+    fn conversation_title_rename_rejects_stale_blank_fallback_and_alias() -> Result<()> {
+        use crate::connectors::native_title::REVISION_KEY;
+        for batched in [false, true] {
+            let dir = TempDir::new()?;
+            let storage = FrankenStorage::open(&dir.path().join("title.db"))?;
+            let agent = storage.ensure_agent(&Agent {
+                id: None,
+                slug: "codex".into(),
+                name: "Codex".into(),
+                version: None,
+                kind: AgentKind::Cli,
+            })?;
+            let persist = |conv: &Conversation| -> Result<InsertOutcome> {
+                if batched {
+                    Ok(storage
+                        .insert_conversations_batched(&[(agent, None, conv)])?
+                        .remove(0))
+                } else {
+                    storage.insert_conversation_tree(agent, None, conv)
+                }
+            };
+            let mut conv = gh423_storage_snapshot();
+            conv.agent_slug = "codex".into();
+            conv.source_path = dir.path().join("sessions/rollout-1.jsonl");
+            conv.title = Some("Original".into());
+            conv.metadata_json = serde_json::json!({"keep": 42});
+            let initial = persist(&conv)?;
+            let messages = serde_json::to_value(storage.fetch_messages(initial.conversation_id)?)?;
+            let path = conv.source_path.clone();
+            for (title, revision, alias, changed) in [
+                ("Renamed", Some(20), false, true),
+                ("Renamed", Some(20), false, false),
+                ("Old snapshot", Some(19), false, false),
+                ("Equal revision conflict", Some(20), false, false),
+                ("  ", Some(22), false, false),
+                ("Inferred from message", None, false, false),
+                ("Other physical source", Some(25), true, false),
+            ] {
+                conv.title = Some(title.into());
+                conv.metadata_json = serde_json::json!({});
+                if let Some(revision) = revision {
+                    conv.metadata_json[REVISION_KEY] = revision.into();
+                }
+                conv.source_path = if alias {
+                    dir.path().join("other/rollout-1.jsonl")
+                } else {
+                    path.clone()
+                };
+                let result = persist(&conv)?;
+                assert_eq!(result.conversation_id, initial.conversation_id);
+                assert_eq!(result.title_changed, changed);
+                assert!(result.inserted_indices.is_empty());
+                assert!(result.updated_indices.is_empty());
+                let rows = storage.list_conversations(10, 0)?;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].title.as_deref(), Some("Renamed"));
+                assert_eq!(rows[0].source_path, path);
+                assert_eq!(rows[0].metadata_json["keep"], 42);
+                assert_eq!(rows[0].metadata_json[REVISION_KEY], 20);
+                assert_eq!(
+                    serde_json::to_value(storage.fetch_messages(result.conversation_id)?)?,
+                    messages
+                );
+            }
+        }
+        Ok(())
     }
 
     /// mt90z: a Codebuff replay carries the workspace from its run-state

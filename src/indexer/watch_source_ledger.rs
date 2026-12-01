@@ -242,6 +242,7 @@ impl WatchSourceLedger {
         };
         let primary_before = RefCell::new(None);
         let parent_before = RefCell::new(None);
+        let title_index_before = RefCell::new(None);
         let current_source = RefCell::new(None::<DiscoveredSourceFile>);
         let filtered = Cell::new(false);
         let ledger = RefCell::new(self);
@@ -418,6 +419,10 @@ impl WatchSourceLedger {
             }
             *primary_before.borrow_mut() = source_file_observation(&source.source_path);
             *parent_before.borrow_mut() = dependencies.parent_for(&source.source_path).cloned();
+            *title_index_before.borrow_mut() =
+                crate::connectors::native_title::codex_title_dependency(source)
+                    .as_deref()
+                    .and_then(source_file_observation);
             *current_source.borrow_mut() = Some(source.clone());
             true
         };
@@ -444,7 +449,7 @@ impl WatchSourceLedger {
             let Some(key) = source_ledger_key(&completion.source, &ctx) else {
                 return Ok(());
             };
-            let value = if let Some(observation) = prefix_observation {
+            let mut value = if let Some(observation) = prefix_observation {
                 anyhow::ensure!(
                     completion.required_sidecars.is_empty(),
                     "prefix receipt cannot certify unobserved sidecars"
@@ -476,6 +481,9 @@ impl WatchSourceLedger {
                     "watch_published": true,
                 })
             };
+            if let Some(before) = title_index_before.borrow_mut().take() {
+                value["codex_title_index"] = before;
+            }
             let mut observation = ReceiptBuffer::default();
             if serde_json::to_writer(&mut observation, &value).is_err() {
                 return Ok(());
