@@ -21208,12 +21208,154 @@ fn franken_batch_insert_new_messages(
     )
 }
 
+/// Recover the native v2 fields on messages retained from an earlier scan.
+/// OpenCode sorts v2 by seq, so the normalized index can differ from v1.
+fn franken_enrich_opencode_v2_message_metadata(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    conv: &Conversation,
+) -> Result<()> {
+    if conv.agent_slug != "opencode"
+        || conv.metadata_json["source"] != "sqlite"
+        || conv.metadata_json["opencode_schema"] != "v2"
+    {
+        return Ok(());
+    }
+    let Some(session_id) = conv.external_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+
+    let source_path: Option<String> = tx
+        .query_row_map(
+            "SELECT c.source_path FROM conversations c JOIN agents a ON a.id = c.agent_id
+             WHERE c.id = ?1 AND c.source_id = ?2 AND c.external_id = ?3 AND a.slug = 'opencode'",
+            fparams![conversation_id, conv.source_id.as_str(), session_id],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    let Some(source_path) = source_path.as_deref().map(Path::new) else {
+        return Ok(());
+    };
+    // The connector emits <db file>/<encoded session id>. Only the DB
+    // component can be resolved on disk when a scan spells the path differently.
+    let same_database = |left: &Path, right: &Path| {
+        left.file_name() == right.file_name()
+            && matches!(
+                (
+                    left.parent().and_then(|db| db.canonicalize().ok()),
+                    right.parent().and_then(|db| db.canonicalize().ok()),
+                ),
+                (Some(canonical), Some(incoming)) if canonical == incoming
+            )
+    };
+    if source_path != conv.source_path && !same_database(source_path, &conv.source_path) {
+        return Ok(());
+    }
+
+    let mut incoming = HashMap::new();
+    for message in &conv.messages {
+        if message.extra_json["session_id"].as_str() == Some(session_id)
+            && let Some(native_id) = message.extra_json["message_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+        {
+            incoming
+                .entry(native_id)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(message));
+        }
+    }
+    if incoming.is_empty() {
+        return Ok(());
+    }
+
+    let mut matches = HashMap::new();
+    for row in tx.query_params(
+        "SELECT id, role, author, created_at, content, extra_json, extra_bin, length(extra_bin)
+         FROM messages WHERE conversation_id = ?1",
+        fparams![conversation_id],
+    )? {
+        let mut extra = franken_read_message_extra_compat(&row, 5, 6);
+        let Some((native_id, Some(message))) = extra["message_id"]
+            .as_str()
+            .and_then(|id| incoming.get_key_value(id))
+        else {
+            continue;
+        };
+        if extra["session_id"].as_str() != Some(session_id) {
+            continue;
+        }
+        let slot = match matches.entry(*native_id) {
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(None),
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                // Multiple canonical rows claim the same native identity.
+                slot.insert(None);
+                continue;
+            }
+        };
+        if role_from_str(&row.get_typed::<String>(1)?) != message.role
+            || row.get_typed::<Option<String>>(2)? != message.author
+            || row.get_typed::<Option<i64>>(3)? != message.created_at
+            || row.get_typed::<String>(4)? != message.content
+        {
+            continue;
+        }
+        let Some(fields) = extra.as_object_mut() else {
+            continue;
+        };
+        let source_type = &message.extra_json["type"];
+        let source_seq = &message.extra_json["seq"];
+        let mut changed = false;
+        for (key, value) in [
+            (
+                "type",
+                source_type
+                    .as_str()
+                    .filter(|kind| !kind.is_empty())
+                    .map(|_| source_type),
+            ),
+            ("seq", source_seq.as_i64().map(|_| source_seq)),
+        ] {
+            if let Some(value) = value
+                && !fields.contains_key(key)
+            {
+                fields.insert(key.to_owned(), value.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            let id = row.get_typed::<i64>(0)?;
+            let binary = row.get_typed::<Option<i64>>(7)?.unwrap_or(0) > 0;
+            *slot = Some((id, extra, binary));
+        }
+    }
+
+    for (id, extra, binary) in matches.into_values().flatten() {
+        if binary {
+            let payload = serialize_json_to_msgpack(&extra)
+                .context("encoding enriched OpenCode message metadata")?;
+            tx.execute_compat(
+                "UPDATE messages SET extra_bin = ?2 WHERE id = ?1",
+                fparams![id, payload.as_slice()],
+            )?;
+        } else {
+            let json = serde_json::to_string(&extra)?;
+            tx.execute_compat(
+                "UPDATE messages SET extra_json = ?2 WHERE id = ?1",
+                fparams![id, json.as_str()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn franken_append_insert_new_messages<'a>(
     tx: &FrankenTransaction<'_>,
     conversation_id: i64,
     messages: &[&'a Message],
     conv: &Conversation,
 ) -> Result<Vec<(i64, &'a Message)>> {
+    franken_enrich_opencode_v2_message_metadata(tx, conversation_id, conv)?;
     let mut inserted = Vec::with_capacity(messages.len());
     for msg in messages {
         if native_messages_are_reconciled(conv) || source_prefix_packet(conv) {
@@ -37677,6 +37819,128 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             })
             .unwrap();
         assert_eq!(conversation_count, 2);
+    }
+
+    #[test]
+    fn opencode_v2_metadata_replay_requires_whole_row_identity() -> Result<()> {
+        let dir = TempDir::new()?;
+        for batched in [false, true] {
+            let storage = FrankenStorage::open(&dir.path().join(format!("replay-{batched}.db")))?;
+            let agent = storage.ensure_agent(&Agent {
+                id: None,
+                slug: "opencode".into(),
+                name: "OpenCode".into(),
+                version: None,
+                kind: AgentKind::Cli,
+            })?;
+            let persist = |conv: &Conversation| -> Result<InsertOutcome> {
+                if batched {
+                    storage
+                        .insert_conversations_batched_with_analytics(&[(agent, None, conv)], false)?
+                        .pop()
+                        .context("missing OpenCode outcome")
+                } else {
+                    storage.insert_conversation_tree_with_analytics(agent, None, conv, false)
+                }
+            };
+            let mut conv = Conversation {
+                id: None,
+                agent_slug: "opencode".into(),
+                workspace: None,
+                external_id: Some("ses_replay".into()),
+                title: None,
+                source_path: dir.path().join("opencode.db").join("ses_replay"),
+                started_at: Some(1_700_000_000_000),
+                ended_at: Some(1_700_000_000_004),
+                approx_tokens: None,
+                metadata_json: serde_json::json!({"source": "sqlite", "opencode_schema": "v1"}),
+                messages: (0..5)
+                    .map(|idx| Message {
+                        id: None,
+                        idx,
+                        role: MessageRole::Agent,
+                        author: Some("model".into()),
+                        created_at: Some(1_700_000_000_000 + idx),
+                        content: format!("message {idx}"),
+                        extra_json: serde_json::json!({
+                            "session_id": "ses_replay",
+                            "message_id": format!("msg_{}", idx.min(3)),
+                        }),
+                        snippets: Vec::new(),
+                    })
+                    .collect(),
+                source_id: "local".into(),
+                origin_host: None,
+            };
+            conv.messages[0].extra_json["type"] = serde_json::json!("retained");
+            let initial = persist(&conv)?;
+            let original = conv.messages.clone();
+            // Exercise the legacy text envelope alongside canonical MessagePack.
+            storage.raw().execute_compat(
+                "UPDATE messages SET extra_json = ?2, extra_bin = NULL
+                 WHERE conversation_id = ?1 AND idx = 0",
+                fparams![initial.conversation_id, original[0].extra_json.to_string()],
+            )?;
+            let snapshot = || -> Result<_> {
+                storage
+                    .raw()
+                    .query_with_params(
+                        "SELECT id, idx, content, extra_json, extra_bin FROM messages
+                         WHERE conversation_id = ?1 ORDER BY idx",
+                        &[SqliteValue::from(initial.conversation_id)],
+                    )?
+                    .iter()
+                    .map(|row| {
+                        Ok((
+                            row.get_typed::<i64>(0)?,
+                            row.get_typed::<i64>(1)?,
+                            row.get_typed::<String>(2)?,
+                            franken_read_message_extra_compat(row, 3, 4),
+                            row.get_typed::<Option<Vec<u8>>>(4)?.is_some(),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            };
+            let before = snapshot()?;
+            conv.messages.truncate(4);
+            for msg in &mut conv.messages {
+                msg.extra_json["seq"] = serde_json::json!(20 + msg.idx);
+                msg.extra_json["type"] = serde_json::json!("assistant");
+            }
+            conv.messages.swap(0, 1);
+            conv.messages[0].idx = 0;
+            conv.messages[1].idx = 1;
+            conv.messages[2].content = "different body".into();
+            persist(&conv)?;
+            assert_eq!(snapshot()?, before, "v1 packets cannot enrich rows");
+
+            conv.metadata_json["opencode_schema"] = serde_json::json!("v2");
+            let mut other_store = conv.clone();
+            other_store.source_path = dir.path().join("other.db").join("ses_replay");
+            {
+                let mut tx = storage.raw().transaction()?;
+                franken_enrich_opencode_v2_message_metadata(
+                    &tx,
+                    initial.conversation_id,
+                    &other_store,
+                )?;
+                tx.commit()?;
+            }
+            assert_eq!(snapshot()?, before, "another database cannot enrich rows");
+
+            let mut expected = before;
+            expected[0].3["seq"] = serde_json::json!(20);
+            expected[1].3["seq"] = serde_json::json!(21);
+            expected[1].3["type"] = serde_json::json!("assistant");
+            for _ in 0..2 {
+                let outcome = persist(&conv)?;
+                assert_eq!(outcome.conversation_id, initial.conversation_id);
+                assert!(outcome.inserted_indices.is_empty());
+                assert!(outcome.updated_indices.is_empty());
+                assert_eq!(snapshot()?, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]
