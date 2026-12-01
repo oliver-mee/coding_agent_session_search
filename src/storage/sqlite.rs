@@ -9971,6 +9971,9 @@ fn codebuff_tool_count(extra: &serde_json::Value) -> u32 {
         .map_or(0, |blocks| count(blocks))
 }
 
+#[path = "sqlite/claude_metadata_replay.rs"]
+mod claude_metadata_replay;
+
 /// Update only materialized analytics. A deferred initial insert has no metric
 /// row and remains due for normal backfill; a later deferred revision still
 /// corrects an already-published contribution instead of leaving it stale.
@@ -10013,7 +10016,14 @@ fn franken_apply_message_revision_projections(
             fparams![FTS_FRANKEN_REBUILD_FINGERPRINT_META_KEY],
         )?;
     }
-    let old: Option<MessageMetricsEntry> = tx
+    franken_apply_native_revision_analytics(tx, revision)
+}
+
+fn franken_message_revision_metrics(
+    tx: &FrankenTransaction<'_>,
+    message_id: i64,
+) -> Result<Option<MessageMetricsEntry>> {
+    Ok(tx
         .query_row_map(
             "SELECT message_id, created_at_ms, hour_id, day_id, agent_slug, workspace_id,
          source_id, role, content_chars, content_tokens_est, model_name, model_family,
@@ -10050,7 +10060,15 @@ fn franken_apply_message_revision_projections(
                 })
             },
         )
-        .optional()?;
+        .optional()?)
+}
+
+fn franken_apply_native_revision_analytics(
+    tx: &FrankenTransaction<'_>,
+    revision: &NativeMessageRevision,
+) -> Result<()> {
+    let message_id = revision.fts.message_id;
+    let old = franken_message_revision_metrics(tx, message_id)?;
     let message = &revision.message;
     let mut usage = crate::connectors::extract_tokens_for_agent(
         &revision.agent_slug,
@@ -10303,8 +10321,8 @@ fn franken_replace_rollup_contribution(
                 agent.clone(),
                 *workspace,
                 source.clone(),
-                family.clone(),
-                tier.clone(),
+                new.model_family.clone(),
+                new.model_tier.clone(),
             ));
             continue;
         }
@@ -15821,7 +15839,9 @@ impl FrankenStorage {
         conv: &Conversation,
         defer_analytics_updates: bool,
     ) -> Result<InsertOutcome> {
-        if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt") {
+        if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt")
+            || claude_metadata_replay::is_claude_prefix(conv)
+        {
             return self
                 .insert_conversations_batched_with_analytics(
                     &[(agent_id, workspace_id, conv)],
@@ -19231,6 +19251,7 @@ impl FrankenStorage {
 
         let mut outcomes = Vec::with_capacity(conversations.len());
         let mut native_revisions = Vec::new();
+        let mut claude_revisions = Vec::new();
         let mut fts_entries = Vec::new();
         let mut fts_pending_chars = 0usize;
         let mut fts_inserted_total = 0usize;
@@ -19306,6 +19327,7 @@ impl FrankenStorage {
                     &tx,
                     existing_id,
                     conv,
+                    &mut claude_revisions,
                     &mut pending_message_fingerprints,
                     &mut pending_message_replay_fingerprints,
                     "skipping replay-equivalent recovered message with shifted idx during batched merge",
@@ -19445,6 +19467,7 @@ impl FrankenStorage {
                             &tx,
                             existing_id,
                             conv,
+                            &mut claude_revisions,
                             &mut pending_message_fingerprints,
                             &mut pending_message_replay_fingerprints,
                             "skipping replay-equivalent recovered message with shifted idx after duplicate conversation recovery",
@@ -19848,17 +19871,21 @@ impl FrankenStorage {
                 )?;
             }
         }
-        if !native_revisions.is_empty() {
+        let claude_ledger_changed =
+            claude_metadata_replay::apply_analytics(&tx, &pricing_table, claude_revisions)?;
+        if claude_ledger_changed || !native_revisions.is_empty() {
             // Revisions do not advance the rowid watermark. A fresh generation
             // also invalidates checkpoints from an interrupted earlier revision.
             let generation = format!("message_revision:{:032x}", rand::random::<u128>());
-            for tier in [SemanticIdentityTier::Fast, SemanticIdentityTier::Quality] {
-                tx.execute_compat(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-                    fparams![tier.meta_key(), generation.as_str()],
-                )?;
+            if !native_revisions.is_empty() {
+                for tier in [SemanticIdentityTier::Fast, SemanticIdentityTier::Quality] {
+                    tx.execute_compat(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                        fparams![tier.meta_key(), generation.as_str()],
+                    )?;
+                }
+                tx.execute(CLEAR_SEMANTIC_EMBED_WATERMARKS_SQL)?;
             }
-            tx.execute(CLEAR_SEMANTIC_EMBED_WATERMARKS_SQL)?;
             tx.execute_compat(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
                 fparams![
@@ -22041,6 +22068,7 @@ fn franken_collect_batched_existing_new_messages<'a>(
     tx: &FrankenTransaction<'_>,
     conversation_id: i64,
     conv: &'a Conversation,
+    claude_revisions: &mut Vec<claude_metadata_replay::Revision>,
     pending_message_fingerprints: &mut HashMap<i64, HashMap<i64, MessageMergeFingerprint>>,
     pending_message_replay_fingerprints: &mut HashMap<i64, HashSet<MessageReplayFingerprint>>,
     replay_skip_log: &'static str,
@@ -22050,6 +22078,7 @@ fn franken_collect_batched_existing_new_messages<'a>(
     HashSet<MessageReplayFingerprint>,
 )> {
     if let Some(plan) = franken_validate_source_prefix_overlap(tx, conversation_id, conv)? {
+        claude_metadata_replay::reconcile(tx, conversation_id, conv, claude_revisions)?;
         return Ok((plan, HashMap::new(), HashSet::new()));
     }
     if native_messages_are_reconciled(conv) {

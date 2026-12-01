@@ -283,6 +283,140 @@ fn claude_prefix_rejects_divergent_canonical_history_and_provider_substitution()
     Ok(())
 }
 
+fn claude_metadata_fixture() -> Result<Fixture> {
+    let mut fixture = Fixture::for_provider(1, false, true, StablePrefixProvider::ClaudeCode)?;
+    let source = fixture.conversation.source_path.clone();
+    let reply = serde_json::json!({
+        "type": "assistant", "uuid": "reply", "requestId": "request",
+        "timestamp": "2026-11-23T12:00:00Z",
+        "message": {
+            "id": "message", "role": "assistant", "model": "claude-opus-4-6",
+            "content": [
+                {"type": "text", "text": "reply text"},
+                {"type": "tool_use", "id": "tool", "name": "example", "input": {}}
+            ],
+            "usage": {"input_tokens": 100, "output_tokens": 30, "cache_read_input_tokens": 20}
+        }
+    });
+    let user = serde_json::json!({
+        "type": "user", "uuid": "prompt", "timestamp": "2026-11-23T12:00:01Z",
+        "message": {"role": "user", "content": "prompt text"}
+    });
+    std::fs::write(&source, format!("{reply}\n{user}\n"))?;
+    let ctx = ScanContext::with_roots(
+        fixture._directory.path().join("cass"),
+        vec![ScanRoot::local(source)],
+        None,
+    );
+    let mut parsed = crate::connectors::claude_code::ClaudeCodeConnector::new().scan(&ctx)?;
+    fixture.conversation = crate::indexer::persist::map_to_internal(&parsed.remove(0));
+    assert!(source_prefix_packet(&fixture.conversation));
+    assert_eq!(fixture.conversation.messages.len(), 2);
+    Ok(fixture)
+}
+
+#[test]
+fn claude_prefix_repairs_metadata_and_materialized_analytics() -> Result<()> {
+    let fixture = claude_metadata_fixture()?;
+    let mut legacy = fixture.legacy(2);
+    legacy.messages[0].extra_json = serde_json::json!({
+        "custom": {"keep": [1, 2]},
+        "cass": {"message_id": "stale", "model": "gpt-5", "tool_call_count": 3,
+            "attachments": ["keep"]}
+    });
+    let id = fixture
+        .storage
+        .insert_conversations_batched_with_analytics(&[(fixture.agent, None, &legacy)], false)?[0]
+        .conversation_id;
+    let before = fixture.storage.fetch_messages(id)?;
+    let mut mismatch = fixture.conversation.clone();
+    mismatch.messages[1].created_at = None;
+    assert!(fixture.ingest(&mismatch, true).is_err());
+    assert_eq!(fixture.rows(id)?, serde_json::to_value(&before)?);
+    assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
+
+    let mut alias = fixture.conversation.clone();
+    alias.source_path = alias.source_path.with_file_name("alias.jsonl");
+    alias.metadata_json["cass"]["claude_stable_prefix"]["source_path"] =
+        serde_json::to_value(&alias.source_path)?;
+    assert_eq!(fixture.ingest(&alias, false)?.conversation_id, id);
+    assert_eq!(fixture.rows(id)?, serde_json::to_value(&before)?);
+
+    for deferred in [true, false] {
+        let outcome = if deferred {
+            fixture.storage.insert_conversations_batched_with_completion(
+                &[(fixture.agent, None, &fixture.conversation)],
+                true,
+                Some(&fixture.completion()),
+            )?.remove(0)
+        } else {
+            fixture.ingest(&fixture.conversation, false)?
+        };
+        assert!(outcome.inserted_indices.is_empty());
+        assert!(outcome.updated_indices.is_empty());
+        let rows = fixture.storage.fetch_messages(id)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, before[0].id);
+        assert_eq!(rows[0].content, before[0].content);
+        assert_eq!(serde_json::to_value(&rows[1])?, serde_json::to_value(&before[1])?);
+        let extra = &rows[0].extra_json;
+        assert_eq!(extra["cass"]["message_id"], "message");
+        assert_eq!(extra["cass"]["request_id"], "request");
+        assert_eq!(extra["cass"]["model"], "claude-opus-4-6");
+        assert_eq!(extra["cass"]["tool_call_count"], 1);
+        assert_eq!(extra["cass"]["token_usage"]["cache_read_tokens"], 20);
+        assert_eq!(extra["cass"]["attachments"], serde_json::json!(["keep"]));
+        assert_eq!(extra["custom"], legacy.messages[0].extra_json["custom"]);
+        for sql in [
+            "SELECT SUM(api_input_tokens) FROM message_metrics WHERE api_data_source = 'api'",
+            "SELECT SUM(input_tokens) FROM token_usage WHERE data_source = 'api'",
+            "SELECT SUM(api_input_tokens_total) FROM usage_daily",
+            "SELECT SUM(api_input_tokens_total) FROM usage_models_daily WHERE model_family = 'claude'",
+            "SELECT SUM(total_input_tokens) FROM token_daily_stats WHERE agent_slug = 'claude_code' AND source_id = 'local' AND model_family = 'claude'",
+        ] {
+            let count: Option<i64> = fixture.storage.conn.query_row_map(sql, fparams![], |row| row.get_typed(0))?;
+            assert_eq!(count, Some(100), "{sql}");
+        }
+        let summary: (i64, i64, i64, String) = fixture.storage.conn.query_row_map(
+            "SELECT total_input_tokens, api_call_count, tool_call_count, primary_model
+             FROM conversations WHERE id = ?1",
+            fparams![id],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?)),
+        )?;
+        assert_eq!(summary, (100 + before[1].content.len() as i64 / 4, 1, 1, "claude-opus-4-6".into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_prefix_repairs_compact_metadata_before_analytics_backfill() -> Result<()> {
+    let mut fixture = claude_metadata_fixture()?;
+    let mut legacy = fixture.legacy(2);
+    legacy.messages[0].extra_json = serde_json::json!({
+        "cass": {"request_id": "stale", "tool_call_count": 4, "attachments": ["keep"]}
+    });
+    fixture.conversation.messages[0].extra_json = serde_json::json!({
+        "cass": {"message_id": "message", "model": "claude-opus-4-6"}
+    });
+    let id = fixture.storage.insert_conversations_batched_with_analytics(
+        &[(fixture.agent, None, &legacy)], true,
+    )?[0].conversation_id;
+    let outcome = fixture.ingest(&fixture.conversation, false)?;
+    assert_eq!(outcome.conversation_id, id);
+    assert!(outcome.inserted_indices.is_empty());
+    let rows = fixture.storage.fetch_messages(id)?;
+    assert_eq!(rows[0].extra_json["cass"], serde_json::json!({
+        "message_id": "message", "model": "claude-opus-4-6", "attachments": ["keep"]
+    }));
+    for table in ["message_metrics", "usage_daily", "token_usage", "token_daily_stats"] {
+        let count: i64 = fixture.storage.conn.query_row_map(
+            &format!("SELECT COUNT(*) FROM {table}"), fparams![], |row| row.get_typed(0)
+        )?;
+        assert_eq!(count, 0, "{table}");
+    }
+    Ok(())
+}
+
 #[test]
 fn new_prefix_conversation_refuses_a_foreign_provider_before_any_insert() -> Result<()> {
     let fixture = Fixture::for_provider(
