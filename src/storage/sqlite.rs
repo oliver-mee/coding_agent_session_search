@@ -9258,7 +9258,7 @@ fn franken_apply_stored_revision_analytics(
         if usage_only {
             "assistant"
         } else {
-            role_str(&message.role)
+            role_as_str(&message.role)
         },
     );
     if revision.agent_slug == "codebuff" {
