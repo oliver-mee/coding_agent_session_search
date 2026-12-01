@@ -8251,19 +8251,39 @@ fn franken_reconcile_native_title(
     ) else {
         return Ok(false);
     };
-    if conv.external_id.is_none()
-        || !matches!(
+    let Some(external_id) = conv.external_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    if !matches!(
             conv.agent_slug.as_str(),
             "opencode" | "hermes" | "claude_code" | "codex"
         )
     {
         return Ok(false);
     }
-    let (source, previous, mut metadata): (String, Option<String>, serde_json::Value) = tx.query_row_map(
-        "SELECT source_path, title, metadata_json, metadata_bin FROM conversations WHERE id = ?1",
-        fparams![conversation_id],
-        |row| Ok((row.get_typed(0)?, row.get_typed(1)?, franken_read_metadata_compat(row, 2, 3))),
-    )?;
+    let canonical: Option<(String, Option<String>, serde_json::Value)> = tx
+        .query_row_map(
+            "SELECT source_path, title, metadata_json, metadata_bin FROM conversations
+         WHERE id = ?1 AND source_id = ?2 AND external_id = ?3
+         AND agent_id = (SELECT id FROM agents WHERE slug = ?4)",
+            fparams![
+                conversation_id,
+                conv.source_id.as_str(),
+                external_id,
+                conv.agent_slug.as_str()
+            ],
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    row.get_typed(1)?,
+                    franken_read_metadata_compat(row, 2, 3),
+                ))
+            },
+        )
+        .optional()?;
+    let Some((source, previous, mut metadata)) = canonical else {
+        return Ok(false);
+    };
     if !crate::stored_path_identity_matches(&source, &conv.source_path)
         || metadata
             .get(REVISION_KEY)
@@ -9006,6 +9026,21 @@ fn codebuff_tool_count(extra: &serde_json::Value) -> u32 {
         .map_or(0, |blocks| count(blocks))
 }
 
+#[path = "sqlite/claude_metadata_replay.rs"]
+mod claude_metadata_replay;
+
+#[cfg(test)]
+#[path = "sqlite/release_replay_tests.rs"]
+mod release_replay_tests;
+
+fn codex_usage_replay(conv: &Conversation) -> bool {
+    conv.agent_slug == "codex"
+        && conv.messages.iter().any(|message| {
+            message.role == MessageRole::Agent
+                && message.extra_json.pointer("/cass/token_usage").is_some()
+        })
+}
+
 fn codex_metadata_without_usage(extra: &serde_json::Value) -> serde_json::Value {
     let mut extra = extra.clone();
     if let Some(top) = extra.as_object_mut()
@@ -9025,17 +9060,27 @@ fn franken_reconcile_codex_usage(
     conv: &Conversation,
     revisions: &mut Vec<StoredMessageRevision>,
 ) -> Result<()> {
-    if conv.agent_slug != "codex"
-        || !conv.messages.iter().any(|msg| msg.extra_json.pointer("/cass/token_usage").is_some())
-    {
+    if !codex_usage_replay(conv) {
         return Ok(());
     }
-    let source_path: String = tx.query_row_map(
-        "SELECT source_path FROM conversations WHERE id=?1",
-        fparams![conversation_id],
-        |row| row.get_typed(0),
-    )?;
-    if source_path != conv.source_path.to_string_lossy() {
+    let Some(external_id) = conv.external_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let canonical: Option<i64> = tx
+        .query_row_map(
+            "SELECT 1 FROM conversations WHERE id = ?1 AND source_path = ?2
+         AND source_id = ?3 AND external_id = ?4
+         AND agent_id = (SELECT id FROM agents WHERE slug = 'codex')",
+            fparams![
+                conversation_id,
+                conv.source_path.to_string_lossy().as_ref(),
+                conv.source_id.as_str(),
+                external_id
+            ],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    if canonical.is_none() {
         return Ok(());
     }
     for message in &conv.messages {
@@ -9051,37 +9096,54 @@ fn franken_reconcile_codex_usage(
             continue;
         }
         let rows = tx.query_params(
-            "SELECT id, role, author, created_at, content, extra_json, extra_bin
-             FROM messages WHERE conversation_id=?1 AND idx=?2",
-            fparams![conversation_id, message.idx],
+            "SELECT id, extra_json, extra_bin FROM messages
+             WHERE conversation_id = ?1 AND idx = ?2 AND role IN ('agent', 'assistant')
+               AND author IS ?3 AND created_at IS ?4 AND content IS ?5 LIMIT 2",
+            fparams![conversation_id, message.idx, message.author.as_deref(),
+                message.created_at, message.content.as_str()],
         )?;
-        let Some(row) = rows.first() else { continue };
-        if role_from_str(&row.get_typed::<String>(1)?) != message.role
-            || row.get_typed::<Option<String>>(2)? != message.author
-            || row.get_typed::<Option<i64>>(3)? != message.created_at
-            || row.get_typed::<String>(4)? != message.content
-        {
+        let [row] = rows.as_slice() else {
             continue;
-        }
-        let old = franken_read_message_extra_compat(row, 5, 6);
-        if old == message.extra_json
+        };
+        let json: Option<String> = row.get_typed(1)?;
+        let bin: Option<Vec<u8>> = row.get_typed(2)?;
+        let binary = bin.as_deref().filter(|bytes| !bytes.is_empty());
+        let mut old: serde_json::Value = if let Some(bytes) = binary {
+            rmp_serde::from_slice(bytes).context("invalid canonical Codex message metadata")?
+        } else if let Some(json) = &json {
+            serde_json::from_str(json).context("invalid canonical Codex message metadata")?
+        } else {
+            serde_json::Value::Null
+        };
+        if old.pointer("/cass/token_usage") == message.extra_json.pointer("/cass/token_usage")
             || codex_metadata_without_usage(&old) != codex_metadata_without_usage(&message.extra_json)
         {
             continue;
         }
         let message_id: i64 = row.get_typed(0)?;
-        let (json, bin) = franken_message_insert_payload(message)?;
-        tx.execute_compat(
-            "UPDATE messages SET extra_json=?2, extra_bin=?3 WHERE id=?1",
-            fparams![message_id, json.as_deref(), bin.as_deref()],
-        )?;
+        old["cass"]["token_usage"] = message.extra_json["cass"]["token_usage"].clone();
+        if binary.is_none() && json.is_some() {
+            let encoded = serde_json::to_string(&old)?;
+            tx.execute_compat(
+                "UPDATE messages SET extra_json = ?2 WHERE id = ?1",
+                fparams![message_id, encoded.as_str()],
+            )?;
+        } else {
+            let encoded = rmp_serde::to_vec(&old)?;
+            tx.execute_compat(
+                "UPDATE messages SET extra_bin = ?2 WHERE id = ?1",
+                fparams![message_id, encoded.as_slice()],
+            )?;
+        }
+        let mut revised = message.clone();
+        revised.extra_json = old;
         revisions.push(StoredMessageRevision {
             agent_slug: "codex",
             conversation_id,
             started_at: conv.started_at,
             source_id: conv.source_id.clone(),
             previous_content_chars: message.content.len() as i64,
-            message: message.clone(),
+            message: revised,
             fts: FtsEntry::from_message(message_id, message, conv),
         });
     }
@@ -9133,7 +9195,14 @@ fn franken_apply_message_revision_projections(
             )?;
         }
     }
-    let old: Option<MessageMetricsEntry> = tx
+    franken_apply_stored_revision_analytics(tx, revision, pricing_table)
+}
+
+fn franken_message_revision_metrics(
+    tx: &FrankenTransaction<'_>,
+    message_id: i64,
+) -> Result<Option<MessageMetricsEntry>> {
+    Ok(tx
         .query_row_map(
             "SELECT message_id, created_at_ms, hour_id, day_id, agent_slug, workspace_id,
          source_id, role, content_chars, content_tokens_est, model_name, model_family,
@@ -9170,13 +9239,27 @@ fn franken_apply_message_revision_projections(
                 })
             },
         )
-        .optional()?;
+        .optional()?)
+}
+
+fn franken_apply_stored_revision_analytics(
+    tx: &FrankenTransaction<'_>,
+    revision: &StoredMessageRevision,
+    pricing_table: &PricingTable,
+) -> Result<()> {
+    let message_id = revision.fts.message_id;
+    let old = franken_message_revision_metrics(tx, message_id)?;
     let message = &revision.message;
+    let usage_only = revision.agent_slug == "codex";
     let mut usage = crate::connectors::extract_tokens_for_agent(
         revision.agent_slug,
         &message.extra_json,
         &message.content,
-        &role_str(&message.role),
+        if usage_only {
+            "assistant"
+        } else {
+            role_str(&message.role)
+        },
     );
     if revision.agent_slug == "codebuff" {
         usage.tool_call_count = codebuff_tool_count(&message.extra_json);
@@ -9187,25 +9270,23 @@ fn franken_apply_message_revision_projections(
     if let Some(old) = old {
         // Track A may have been backfilled while Track B remains deferred.
         anyhow::ensure!(
-            if revision.agent_slug == "codebuff" {
-                old.api_data_source == "estimated" && old.model_name.is_none()
-            } else {
-                old.model_name == usage.model_name
-            },
+            usage_only || (old.api_data_source == "estimated" && old.model_name.is_none()),
             "Codebuff / Freebuff revision has unsupported provider-usage analytics"
         );
         let mut new = old.clone();
-        new.content_chars = content_chars;
-        new.content_tokens_est = content_chars / 4;
+        if !usage_only {
+            new.content_chars = content_chars;
+            new.content_tokens_est = content_chars / 4;
+            new.tool_call_count = i64::from(usage.tool_call_count);
+            new.has_tool_calls = usage.has_tool_calls;
+            new.has_plan = has_plan_for_role(&new.role, &message.content);
+        }
         new.api_data_source = usage.data_source.as_str().to_owned();
         new.api_input_tokens = usage.input_tokens;
         new.api_output_tokens = usage.output_tokens;
         new.api_cache_read_tokens = usage.cache_read_tokens;
         new.api_cache_creation_tokens = usage.cache_creation_tokens;
         new.api_thinking_tokens = usage.thinking_tokens;
-        new.tool_call_count = i64::from(usage.tool_call_count);
-        new.has_tool_calls = usage.has_tool_calls;
-        new.has_plan = has_plan_for_role(&new.role, &message.content);
         franken_replace_revision_rollup_contribution(tx, &old, &new)?;
         tx.execute_compat(
             "UPDATE message_metrics SET content_chars = ?2, content_tokens_est = ?3,
@@ -9233,22 +9314,26 @@ fn franken_apply_message_revision_projections(
     let ledger = tx.query_params(
         "SELECT day_id, source_id, model_family, content_chars, input_tokens, output_tokens,
          cache_read_tokens, cache_creation_tokens, thinking_tokens, total_tokens,
-         tool_call_count, estimated_cost_usd, data_source, model_name
+         tool_call_count, estimated_cost_usd, data_source, model_name, has_tool_calls
          FROM token_usage WHERE message_id = ?1",
         fparams![message_id],
     )?;
     if let Some(old) = ledger.first() {
         anyhow::ensure!(
-            if revision.agent_slug == "codebuff" {
-                old.get_typed::<String>(12)? == "estimated"
-                    && old.get_typed::<Option<String>>(13)?.is_none()
-            } else {
-                old.get_typed::<Option<String>>(13)? == usage.model_name
-            },
+            usage_only || (old.get_typed::<String>(12)? == "estimated"
+                && old.get_typed::<Option<String>>(13)?.is_none()),
             "Codebuff / Freebuff revision has unsupported provider-usage token ledger"
         );
+        let previous_chars: i64 = old.get_typed(3)?;
+        let previous_tool_calls: i64 = old.get_typed(10)?;
+        let (ledger_chars, tool_calls, has_tool_calls) = if usage_only {
+            (previous_chars, previous_tool_calls, old.get_typed::<i64>(14)?)
+        } else {
+            (content_chars, i64::from(usage.tool_call_count), i64::from(usage.has_tool_calls))
+        };
+        let model: Option<String> = old.get_typed(13)?;
         let cost = pricing_table.compute_cost(
-            usage.model_name.as_deref(), old.get_typed(0)?, usage.input_tokens,
+            model.as_deref(), old.get_typed(0)?, usage.input_tokens,
             usage.output_tokens, usage.cache_read_tokens, usage.cache_creation_tokens,
         );
         let delta = TokenStatsDelta {
@@ -9264,8 +9349,8 @@ fn franken_apply_message_revision_projections(
                 - old.get_typed::<Option<i64>>(8)?.unwrap_or(0),
             grand_total_tokens: usage.total_tokens().unwrap_or(0)
                 - old.get_typed::<Option<i64>>(9)?.unwrap_or(0),
-            total_content_chars: content_chars - old.get_typed::<i64>(3)?,
-            total_tool_calls: i64::from(usage.tool_call_count) - old.get_typed::<i64>(10)?,
+            total_content_chars: ledger_chars - previous_chars,
+            total_tool_calls: tool_calls - previous_tool_calls,
             estimated_cost_usd: cost.unwrap_or(0.0) - old.get_typed::<Option<f64>>(11)?.unwrap_or(0.0),
             ..TokenStatsDelta::default()
         };
@@ -9319,12 +9404,12 @@ fn franken_apply_message_revision_projections(
              estimated_cost_usd = ?11, data_source = ?12 WHERE message_id = ?1",
             fparams![
                 message_id,
-                content_chars,
+                ledger_chars,
                 usage.input_tokens,
                 usage.output_tokens,
                 usage.total_tokens(),
-                i64::from(usage.tool_call_count),
-                i64::from(usage.has_tool_calls),
+                tool_calls,
+                has_tool_calls,
                 usage.cache_read_tokens,
                 usage.cache_creation_tokens,
                 usage.thinking_tokens, cost, usage.data_source.as_str()
@@ -9433,8 +9518,8 @@ fn franken_replace_revision_rollup_contribution(
                 agent.clone(),
                 *workspace,
                 source.clone(),
-                family.clone(),
-                tier.clone(),
+                new.model_family.clone(),
+                new.model_tier.clone(),
             ));
             continue;
         }
@@ -14606,7 +14691,10 @@ impl FrankenStorage {
         conv: &Conversation,
         defer_analytics_updates: bool,
     ) -> Result<InsertOutcome> {
-        if conv.agent_slug == "codebuff" {
+        if conv.agent_slug == "codebuff"
+            || codex_usage_replay(conv)
+            || claude_metadata_replay::can_replay(conv)
+        {
             return self
                 .insert_conversations_batched_with_analytics(
                     &[(agent_id, workspace_id, conv)],
@@ -17829,6 +17917,7 @@ impl FrankenStorage {
 
         let mut outcomes = Vec::with_capacity(conversations.len());
         let mut message_revisions = Vec::new();
+        let mut claude_revisions = Vec::new();
         let mut fts_entries = Vec::new();
         let mut fts_pending_chars = 0usize;
         let mut fts_inserted_total = 0usize;
@@ -17881,6 +17970,7 @@ impl FrankenStorage {
 
             let conv_id = if let Some(existing_id) = existing_conv_id {
                 franken_reconcile_codex_usage(&tx, existing_id, conv, &mut message_revisions)?;
+                claude_metadata_replay::reconcile(&tx, existing_id, conv, &mut claude_revisions)?;
                 session_count_delta = 0;
                 let (
                     ExistingConversationNewMessages {
@@ -18018,6 +18108,13 @@ impl FrankenStorage {
                         new_conv_id
                     }
                     ConversationInsertStatus::Existing(existing_id) => {
+                        franken_reconcile_codex_usage(&tx, existing_id, conv, &mut message_revisions)?;
+                        claude_metadata_replay::reconcile(
+                            &tx,
+                            existing_id,
+                            conv,
+                            &mut claude_revisions,
+                        )?;
                         session_count_delta = 0;
                         pending_conversation_ids.insert(conversation_key.clone(), existing_id);
                         let (
@@ -18439,17 +18536,24 @@ impl FrankenStorage {
                 defer_lexical_updates,
             )?;
         }
-        if message_revisions.iter().any(|revision| revision.agent_slug == "codebuff") {
-            // Revisions do not advance the rowid watermark. A fresh generation
+        let claude_ledger_changed =
+            claude_metadata_replay::apply_analytics(&tx, &pricing_table, claude_revisions)?;
+        if claude_ledger_changed || !message_revisions.is_empty() {
+// Revisions do not advance the rowid watermark. A fresh generation
             // also invalidates checkpoints from an interrupted earlier revision.
             let generation = format!("message_revision:{:032x}", rand::random::<u128>());
-            for tier in [SemanticIdentityTier::Fast, SemanticIdentityTier::Quality] {
-                tx.execute_compat(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-                    fparams![tier.meta_key(), generation.as_str()],
-                )?;
+            if message_revisions
+                .iter()
+                .any(|revision| revision.agent_slug == "codebuff")
+            {
+                for tier in [SemanticIdentityTier::Fast, SemanticIdentityTier::Quality] {
+                    tx.execute_compat(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                        fparams![tier.meta_key(), generation.as_str()],
+                    )?;
+                }
+                tx.execute(CLEAR_SEMANTIC_EMBED_WATERMARKS_SQL)?;
             }
-            tx.execute(CLEAR_SEMANTIC_EMBED_WATERMARKS_SQL)?;
             tx.execute_compat(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
                 fparams![
@@ -38575,6 +38679,50 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             language: Some("text".into()),
             snippet_text: Some("second snippet".into()),
         });
+    }
+
+    #[test]
+    fn hermes_preserves_identical_messages_at_distinct_positions() {
+        for route in 0..3 {
+            for ingest_prefix in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let storage = FrankenStorage::open(&dir.path().join("hermes.db")).unwrap();
+                let agent = storage
+                    .ensure_agent(&Agent {
+                        id: None,
+                        slug: "hermes".into(),
+                        name: "Hermes".into(),
+                        version: None,
+                        kind: AgentKind::Cli,
+                    })
+                    .unwrap();
+                let mut conv = gh423_storage_snapshot();
+                conv.agent_slug = "hermes".into();
+                conv.external_id = Some("synthetic-hermes".into());
+                conv.source_path = PathBuf::from("/synthetic/hermes/state.db");
+                conv.metadata_json = serde_json::json!({});
+                for message in &mut conv.messages {
+                    message.extra_json = serde_json::json!({});
+                    message.snippets.clear();
+                }
+                if ingest_prefix {
+                    let mut prefix = conv.clone();
+                    prefix.messages.truncate(1);
+                    let first = gh423_persist(&storage, agent, &prefix, route).unwrap();
+                    assert_eq!(first.inserted_indices, vec![0]);
+                }
+                let complete = gh423_persist(&storage, agent, &conv, route).unwrap();
+                let expected = if ingest_prefix {
+                    vec![1, 2]
+                } else {
+                    vec![0, 1, 2]
+                };
+                assert_eq!(complete.inserted_indices, expected);
+                let repeat = gh423_persist(&storage, agent, &conv, route).unwrap();
+                assert!(repeat.inserted_indices.is_empty());
+                assert_eq!(repeat.conversation_id, complete.conversation_id);
+            }
+        }
     }
 
     fn gh423_persist(
