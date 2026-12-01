@@ -9971,6 +9971,118 @@ fn codebuff_tool_count(extra: &serde_json::Value) -> u32 {
         .map_or(0, |blocks| count(blocks))
 }
 
+fn codex_usage_payload(message: &Message) -> Option<&serde_json::Value> {
+    if message.role != MessageRole::Agent {
+        return None;
+    }
+    message.extra_json.pointer("/cass/token_usage")
+}
+
+fn codex_without_usage(extra: &serde_json::Value) -> serde_json::Value {
+    let mut extra = extra.clone();
+    if let Some(top) = extra.as_object_mut()
+        && let Some(cass) = top
+            .get_mut("cass")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        cass.remove("token_usage");
+        if cass.is_empty() {
+            top.remove("cass");
+        }
+    }
+    extra
+}
+
+/// Replay only the provider usage on the same source occurrence. Prefix
+/// packets reach this point after validating the whole canonical overlap.
+fn franken_reconcile_codex_usage(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    conv: &Conversation,
+    revisions: &mut Vec<NativeMessageRevision>,
+) -> Result<()> {
+    if conv.agent_slug != "codex"
+        || !conv
+            .messages
+            .iter()
+            .any(|m| codex_usage_payload(m).is_some())
+    {
+        return Ok(());
+    }
+    let same_source: Option<i64> = tx
+        .query_row_map(
+            "SELECT 1 FROM conversations WHERE id = ?1 AND source_path = ?2
+         AND source_id = ?3 AND external_id IS ?4
+         AND agent_id = (SELECT id FROM agents WHERE slug = 'codex')",
+            fparams![
+                conversation_id,
+                conv.source_path.to_string_lossy().as_ref(),
+                conv.source_id.as_str(),
+                conv.external_id.as_deref(),
+            ],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    if same_source.is_none() {
+        return Ok(());
+    }
+    for message in &conv.messages {
+        let Some(payload) = codex_usage_payload(message) else {
+            continue;
+        };
+        let usage = crate::connectors::extract_tokens_for_agent(
+            "codex",
+            &message.extra_json,
+            &message.content,
+            "assistant",
+        );
+        if !usage.has_token_data() || usage.data_source.as_str() != "api" {
+            continue;
+        }
+        let rows = tx.query_params(
+            "SELECT id, extra_json, extra_bin FROM messages
+             WHERE conversation_id = ?1 AND idx = ?2 AND role IN ('agent', 'assistant')
+               AND author IS ?3 AND created_at IS ?4 AND content IS ?5 LIMIT 2",
+            fparams![
+                conversation_id,
+                message.idx,
+                message.author.as_deref(),
+                message.created_at,
+                message.content.as_str()
+            ],
+        )?;
+        let [row] = rows.as_slice() else {
+            continue;
+        };
+        let mut old = franken_read_message_extra_compat(row, 1, 2);
+        if old.pointer("/cass/token_usage") == Some(payload)
+            || codex_without_usage(&old) != codex_without_usage(&message.extra_json)
+        {
+            continue;
+        }
+        let message_id: i64 = row.get_typed(0)?;
+        old["cass"]["token_usage"] = payload.clone();
+        let mut revised = message.clone();
+        revised.extra_json = old;
+        let (json, bin) = franken_message_insert_payload(&revised)?;
+        tx.execute_compat(
+            "UPDATE messages SET extra_json = ?2, extra_bin = ?3 WHERE id = ?1",
+            fparams![message_id, json.as_deref(), bin.as_deref()],
+        )?;
+        revisions.push(NativeMessageRevision {
+            agent_slug: conv.agent_slug.clone(),
+            projection_needed: true,
+            conversation_id,
+            started_at: None,
+            source_id: conv.source_id.clone(),
+            previous_content_chars: 0,
+            fts: FtsEntry::from_message(message_id, message, conv),
+            message: revised,
+        });
+    }
+    Ok(())
+}
+
 /// Update only materialized analytics. A deferred initial insert has no metric
 /// row and remains due for normal backfill; a later deferred revision still
 /// corrects an already-published contribution instead of leaving it stale.
@@ -9978,10 +10090,13 @@ fn franken_apply_message_revision_projections(
     storage: &FrankenStorage,
     tx: &FrankenTransaction<'_>,
     revision: &NativeMessageRevision,
+    pricing_table: &PricingTable,
     defer_lexical_updates: bool,
 ) -> Result<()> {
     let message_id = revision.fts.message_id;
-    if !defer_lexical_updates
+    let usage_only = revision.agent_slug == "codex";
+    if !usage_only
+        && !defer_lexical_updates
         && !storage.fts_inline_writes_suspended()
         && storage.fts_messages_present_cached(tx)
     {
@@ -10000,7 +10115,7 @@ fn franken_apply_message_revision_projections(
             fparams![message_id],
         )?;
         franken_batch_insert_fts(storage, tx, std::slice::from_ref(&fts))?;
-    } else {
+    } else if !usage_only {
         tx.execute_compat(
             "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
             fparams![
@@ -10056,7 +10171,11 @@ fn franken_apply_message_revision_projections(
         &revision.agent_slug,
         &message.extra_json,
         &message.content,
-        &role_str(&message.role),
+        if usage_only {
+            "assistant"
+        } else {
+            role_as_str(&message.role)
+        },
     );
     if revision.agent_slug == "codebuff" {
         usage.tool_call_count = codebuff_tool_count(&message.extra_json);
@@ -10065,7 +10184,7 @@ fn franken_apply_message_revision_projections(
     // Pinned FAD estimates both native providers without model attribution.
     // A later extractor upgrade needs explicit model-bucket reconciliation.
     anyhow::ensure!(
-        usage.model_name.is_none(),
+        usage_only || usage.model_name.is_none(),
         "Native message revision has unsupported model attribution"
     );
     let content_chars =
@@ -10073,26 +10192,30 @@ fn franken_apply_message_revision_projections(
     if let Some(old) = old {
         // Track A may have been backfilled while Track B remains deferred.
         anyhow::ensure!(
-            old.api_data_source == "estimated" && old.model_name.is_none(),
+            usage_only || (old.model_name.is_none() && old.api_data_source == "estimated"),
             "Native message revision has unsupported provider-usage analytics"
         );
         let mut new = old.clone();
-        new.content_chars = content_chars;
-        new.content_tokens_est = content_chars / 4;
+        if !usage_only {
+            new.content_chars = content_chars;
+            new.content_tokens_est = content_chars / 4;
+            new.tool_call_count = i64::from(usage.tool_call_count);
+            new.has_tool_calls = usage.has_tool_calls;
+            new.has_plan = has_plan_for_role(&new.role, &message.content);
+        }
         new.api_input_tokens = usage.input_tokens;
         new.api_output_tokens = usage.output_tokens;
         new.api_cache_read_tokens = usage.cache_read_tokens;
         new.api_cache_creation_tokens = usage.cache_creation_tokens;
         new.api_thinking_tokens = usage.thinking_tokens;
-        new.tool_call_count = i64::from(usage.tool_call_count);
-        new.has_tool_calls = usage.has_tool_calls;
-        new.has_plan = has_plan_for_role(&new.role, &message.content);
+        new.api_data_source = usage.data_source.as_str().to_owned();
         franken_replace_rollup_contribution(tx, &old, &new)?;
         tx.execute_compat(
             "UPDATE message_metrics SET content_chars = ?2, content_tokens_est = ?3,
              api_input_tokens = ?4, api_output_tokens = ?5, tool_call_count = ?6,
              has_tool_calls = ?7, has_plan = ?8, api_cache_read_tokens = ?9,
-             api_cache_creation_tokens = ?10, api_thinking_tokens = ?11 WHERE message_id = ?1",
+             api_cache_creation_tokens = ?10, api_thinking_tokens = ?11, api_data_source = ?12
+             WHERE message_id = ?1",
             fparams![
                 message_id,
                 new.content_chars,
@@ -10104,7 +10227,8 @@ fn franken_apply_message_revision_projections(
                 i64::from(new.has_plan),
                 new.api_cache_read_tokens,
                 new.api_cache_creation_tokens,
-                new.api_thinking_tokens
+                new.api_thinking_tokens,
+                new.api_data_source.as_str()
             ],
         )?;
     }
@@ -10113,15 +10237,39 @@ fn franken_apply_message_revision_projections(
     let ledger = tx.query_params(
         "SELECT day_id, source_id, model_family, content_chars, input_tokens, output_tokens,
          cache_read_tokens, cache_creation_tokens, thinking_tokens, total_tokens,
-         tool_call_count, estimated_cost_usd, data_source, model_name
+         tool_call_count, estimated_cost_usd, data_source, model_name, has_tool_calls
          FROM token_usage WHERE message_id = ?1",
         fparams![message_id],
     )?;
     if let Some(old) = ledger.first() {
+        let model: Option<String> = old.get_typed(13)?;
         anyhow::ensure!(
-            old.get_typed::<String>(12)? == "estimated"
-                && old.get_typed::<Option<String>>(13)?.is_none(),
+            usage_only || (model.is_none() && old.get_typed::<String>(12)? == "estimated"),
             "Native message revision has unsupported provider-usage token ledger"
+        );
+        // Preserve the ledger's original attribution and non-usage fields.
+        let previous_chars: i64 = old.get_typed(3)?;
+        let previous_tool_calls: i64 = old.get_typed(10)?;
+        let (ledger_chars, tool_calls, has_tool_calls) = if usage_only {
+            (
+                previous_chars,
+                previous_tool_calls,
+                old.get_typed::<i64>(14)?,
+            )
+        } else {
+            (
+                content_chars,
+                i64::from(usage.tool_call_count),
+                i64::from(usage.has_tool_calls),
+            )
+        };
+        let cost = pricing_table.compute_cost(
+            model.as_deref(),
+            old.get_typed(0)?,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_creation_tokens,
         );
         let delta = TokenStatsDelta {
             total_input_tokens: usage.input_tokens.unwrap_or(0)
@@ -10136,9 +10284,10 @@ fn franken_apply_message_revision_projections(
                 - old.get_typed::<Option<i64>>(8)?.unwrap_or(0),
             grand_total_tokens: usage.total_tokens().unwrap_or(0)
                 - old.get_typed::<Option<i64>>(9)?.unwrap_or(0),
-            total_content_chars: content_chars - old.get_typed::<i64>(3)?,
-            total_tool_calls: i64::from(usage.tool_call_count) - old.get_typed::<i64>(10)?,
-            estimated_cost_usd: -old.get_typed::<Option<f64>>(11)?.unwrap_or(0.0),
+            total_content_chars: ledger_chars - previous_chars,
+            total_tool_calls: tool_calls - previous_tool_calls,
+            estimated_cost_usd: cost.unwrap_or(0.0)
+                - old.get_typed::<Option<f64>>(11)?.unwrap_or(0.0),
             ..TokenStatsDelta::default()
         };
         let mut tokens = TokenStatsAggregator::new();
@@ -10188,21 +10337,26 @@ fn franken_apply_message_revision_projections(
             "UPDATE token_usage SET content_chars = ?2, input_tokens = ?3, output_tokens = ?4,
              total_tokens = ?5, tool_call_count = ?6, has_tool_calls = ?7,
              cache_read_tokens = ?8, cache_creation_tokens = ?9, thinking_tokens = ?10,
-             estimated_cost_usd = NULL WHERE message_id = ?1",
+             estimated_cost_usd = ?11, data_source = ?12 WHERE message_id = ?1",
             fparams![
                 message_id,
-                content_chars,
+                ledger_chars,
                 usage.input_tokens,
                 usage.output_tokens,
                 usage.total_tokens(),
-                i64::from(usage.tool_call_count),
-                i64::from(usage.has_tool_calls),
+                tool_calls,
+                has_tool_calls,
                 usage.cache_read_tokens,
                 usage.cache_creation_tokens,
-                usage.thinking_tokens
+                usage.thinking_tokens,
+                cost,
+                usage.data_source.as_str()
             ],
         )?;
         franken_update_conversation_token_summaries_in_tx(tx, revision.conversation_id)?;
+    }
+    if usage_only {
+        return Ok(());
     }
     if !ledger.is_empty() {
         let day = revision
@@ -15821,7 +15975,13 @@ impl FrankenStorage {
         conv: &Conversation,
         defer_analytics_updates: bool,
     ) -> Result<InsertOutcome> {
-        if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt") {
+        if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt")
+            || (conv.agent_slug == "codex"
+                && conv
+                    .messages
+                    .iter()
+                    .any(|m| codex_usage_payload(m).is_some()))
+        {
             return self
                 .insert_conversations_batched_with_analytics(
                     &[(agent_id, workspace_id, conv)],
@@ -19264,6 +19424,7 @@ impl FrankenStorage {
                 codebuff_conv.as_ref(),
                 &mut native_revisions,
             )?;
+            // Only native content revisions change indexed fields.
             let updated_indices = native_revisions[revision_start..]
                 .iter()
                 .map(|revision| revision.message.idx)
@@ -19310,6 +19471,7 @@ impl FrankenStorage {
                     &mut pending_message_replay_fingerprints,
                     "skipping replay-equivalent recovered message with shifted idx during batched merge",
                 )?;
+                franken_reconcile_codex_usage(&tx, existing_id, conv, &mut native_revisions)?;
                 let (inserted_last_idx, inserted_last_created_at) =
                     borrowed_messages_tail_state(&new_messages);
                 let inserted_append_messages =
@@ -19448,6 +19610,12 @@ impl FrankenStorage {
                             &mut pending_message_fingerprints,
                             &mut pending_message_replay_fingerprints,
                             "skipping replay-equivalent recovered message with shifted idx after duplicate conversation recovery",
+                        )?;
+                        franken_reconcile_codex_usage(
+                            &tx,
+                            existing_id,
+                            conv,
+                            &mut native_revisions,
                         )?;
                         let (inserted_last_idx, inserted_last_created_at) =
                             borrowed_messages_tail_state(&new_messages);
@@ -19844,6 +20012,7 @@ impl FrankenStorage {
                     self,
                     &tx,
                     revision,
+                    &pricing_table,
                     defer_lexical_updates,
                 )?;
             }
@@ -19852,13 +20021,18 @@ impl FrankenStorage {
             // Revisions do not advance the rowid watermark. A fresh generation
             // also invalidates checkpoints from an interrupted earlier revision.
             let generation = format!("message_revision:{:032x}", rand::random::<u128>());
-            for tier in [SemanticIdentityTier::Fast, SemanticIdentityTier::Quality] {
-                tx.execute_compat(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-                    fparams![tier.meta_key(), generation.as_str()],
-                )?;
+            if native_revisions
+                .iter()
+                .any(|revision| revision.agent_slug != "codex")
+            {
+                for tier in [SemanticIdentityTier::Fast, SemanticIdentityTier::Quality] {
+                    tx.execute_compat(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                        fparams![tier.meta_key(), generation.as_str()],
+                    )?;
+                }
+                tx.execute(CLEAR_SEMANTIC_EMBED_WATERMARKS_SQL)?;
             }
-            tx.execute(CLEAR_SEMANTIC_EMBED_WATERMARKS_SQL)?;
             tx.execute_compat(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
                 fparams![

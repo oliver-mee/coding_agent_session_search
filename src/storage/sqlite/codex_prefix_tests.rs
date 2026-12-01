@@ -373,6 +373,174 @@ fn codex_prefix_legacy_append_and_replay_use_exact_indices() -> Result<()> {
 }
 
 #[test]
+fn codex_prefix_reconciles_late_usage_in_place() -> Result<()> {
+    use std::io::Write as _;
+
+    for batched in [false, true] {
+        let mut fixture = Fixture::new(1, false, true)?;
+        let source = fixture.conversation.source_path.clone();
+        let scan = || -> Result<Conversation> {
+            let ctx = ScanContext::with_roots(
+                source.parent().context("fixture directory")?.join("cass"),
+                vec![ScanRoot::local(source.clone())],
+                None,
+            );
+            let mut conversations = crate::connectors::codex::CodexConnector::new().scan(&ctx)?;
+            assert_eq!(conversations.len(), 1);
+            Ok(crate::indexer::persist::map_to_internal(
+                &conversations.remove(0),
+            ))
+        };
+        std::fs::write(
+            &source,
+            concat!(
+                r#"{"timestamp":"2026-11-23T12:00:00Z","type":"response_item","model":"gpt-5","payload":{"role":"assistant","content":"First reply"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":40,"output_tokens":12}}}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-23T12:00:01Z","type":"response_item","model":"gpt-5","payload":{"role":"assistant","content":"Second reply"}}"#,
+                "\n",
+            ),
+        )?;
+        let initial = scan()?;
+        assert_eq!(initial.messages.len(), 2);
+        assert!(source_prefix_packet(&initial));
+        assert_eq!(
+            initial.messages[0].extra_json["cass"]["token_usage"]["input_tokens"],
+            40
+        );
+        assert!(
+            initial.messages[1]
+                .extra_json
+                .pointer("/cass/token_usage")
+                .is_none()
+        );
+
+        fixture.conversation = initial;
+        let mut legacy = fixture.legacy(2);
+        legacy.messages[0].extra_json["cass"]["token_usage"]["input_tokens"] = 10.into();
+        let seeded = fixture
+            .storage
+            .insert_conversations_batched_with_analytics(
+                &[(fixture.agent, None, &legacy)],
+                false,
+            )?;
+        let id = seeded[0].conversation_id;
+        let before = fixture.storage.fetch_messages(id)?;
+
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&source)?,
+            "{}",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900,"output_tokens":300},"last_token_usage":{"input_tokens":25,"output_tokens":7,"cached_input_tokens":3}}}}"#,
+        )?;
+        fixture.conversation = scan()?;
+        assert_eq!(fixture.conversation.messages.len(), 2);
+        assert_eq!(
+            fixture.conversation.messages[1].extra_json["cass"]["token_usage"]["input_tokens"],
+            25,
+        );
+
+        if batched {
+            let mut divergent = fixture.conversation.clone();
+            divergent.messages[1].content = "Different canonical text".to_owned();
+            let error = fixture
+                .storage
+                .insert_conversations_batched_with_completion(
+                    &[
+                        (fixture.agent, None, &fixture.conversation),
+                        (fixture.agent, None, &divergent),
+                    ],
+                    false,
+                    Some(&fixture.completion()),
+                )
+                .err()
+                .context("divergent packet accepted")?;
+            assert!(error.to_string().contains("canonical message idx 1"));
+            assert_eq!(fixture.rows(id)?, serde_json::to_value(&before)?);
+            assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
+        }
+
+        let outcome = if batched {
+            fixture
+                .storage
+                .insert_conversations_batched_with_completion(
+                    &[(fixture.agent, None, &fixture.conversation)],
+                    true,
+                    Some(&fixture.completion()),
+                )?
+                .pop()
+                .context("missing replay outcome")?
+        } else {
+            fixture.ingest(&fixture.conversation, false)?
+        };
+        assert_eq!(outcome.conversation_id, id);
+        assert!(outcome.inserted_indices.is_empty());
+        assert!(outcome.updated_indices.is_empty());
+        let after = fixture.storage.fetch_messages(id)?;
+        assert_eq!(after.len(), before.len());
+        for ((old, new), incoming) in before
+            .iter()
+            .zip(&after)
+            .zip(&fixture.conversation.messages)
+        {
+            let mut expected = serde_json::to_value(old)?;
+            expected["extra_json"]["cass"]["token_usage"] =
+                incoming.extra_json["cass"]["token_usage"].clone();
+            assert_eq!(serde_json::to_value(new)?, expected);
+        }
+
+        let usage_totals = |sql| -> Result<(i64, i64, i64)> {
+            Ok(fixture
+                .storage
+                .raw()
+                .query_row_map(sql, fparams![], |row| {
+                    Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?))
+                })?)
+        };
+        let check_analytics = || -> Result<()> {
+            for sql in [
+                "SELECT SUM(api_input_tokens), SUM(api_output_tokens), COUNT(*) FROM message_metrics WHERE api_data_source = 'api'",
+                "SELECT SUM(input_tokens), SUM(output_tokens), COUNT(*) FROM token_usage WHERE data_source = 'api'",
+                "SELECT SUM(api_input_tokens_total), SUM(api_output_tokens_total), SUM(api_coverage_message_count) FROM usage_hourly",
+                "SELECT SUM(api_input_tokens_total), SUM(api_output_tokens_total), SUM(api_coverage_message_count) FROM usage_daily",
+                "SELECT SUM(api_input_tokens_total), SUM(api_output_tokens_total), SUM(api_coverage_message_count) FROM usage_models_daily",
+                "SELECT total_input_tokens, total_output_tokens, api_call_count FROM conversations",
+                "SELECT total_input_tokens, total_output_tokens, api_call_count FROM token_daily_stats WHERE agent_slug = 'all' AND source_id = 'all' AND model_family = 'all'",
+            ] {
+                assert_eq!(usage_totals(sql)?, (65, 19, 2), "{sql}");
+            }
+            Ok(())
+        };
+        check_analytics()?;
+        let generation = token_daily_stats_ledger_fingerprint(fixture.storage.raw())?.fingerprint();
+        assert!(
+            fixture
+                .ingest(&fixture.conversation, batched)?
+                .updated_indices
+                .is_empty()
+        );
+        let mut different_envelope = fixture.conversation.clone();
+        different_envelope.messages[0].extra_json["cass"]["token_usage"]["input_tokens"] =
+            80.into();
+        different_envelope.messages[0].extra_json["cass"]["model"] = "other-model".into();
+        let outcome = fixture.ingest(&different_envelope, batched)?;
+        assert!(outcome.inserted_indices.is_empty());
+        assert!(outcome.updated_indices.is_empty());
+        assert_eq!(fixture.rows(id)?, serde_json::to_value(after)?);
+        check_analytics()?;
+        assert_eq!(
+            token_daily_stats_ledger_fingerprint(fixture.storage.raw())?.fingerprint(),
+            generation
+        );
+        assert_eq!(
+            fixture.storage.source_ingest_ledger_entries()?.len(),
+            usize::from(batched)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn codex_prefix_distinct_repeated_records_survive_new_and_legacy_ingestion() -> Result<()> {
     for batched in [false, true] {
         for timestamps in [false, true] {
