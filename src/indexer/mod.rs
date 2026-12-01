@@ -1159,6 +1159,7 @@ struct CanonicalMutationCounts {
     inserted_conversations: usize,
     inserted_messages: usize,
     updated_messages: usize,
+    renamed_conversations: usize,
 }
 
 impl CanonicalMutationCounts {
@@ -1171,11 +1172,17 @@ impl CanonicalMutationCounts {
                 .inserted_messages
                 .saturating_add(other.inserted_messages),
             updated_messages: self.updated_messages.saturating_add(other.updated_messages),
+            renamed_conversations: self
+                .renamed_conversations
+                .saturating_add(other.renamed_conversations),
         }
     }
 
     fn changed(self) -> bool {
-        self.inserted_conversations > 0 || self.inserted_messages > 0 || self.updated_messages > 0
+        self.inserted_conversations > 0
+            || self.inserted_messages > 0
+            || self.updated_messages > 0
+            || self.renamed_conversations > 0
     }
 }
 
@@ -14807,6 +14814,22 @@ fn source_ledger_matches_with_contract(
     source: &DiscoveredSourceFile,
     producer_contract: &str,
 ) -> bool {
+    if let Some(path) = crate::connectors::native_title::codex_title_dependency(source) {
+        let Some(current) = source_file_observation(&path) else {
+            return false;
+        };
+        if !serde_json::from_str::<serde_json::Value>(observation)
+            .ok()
+            .and_then(|saved| {
+                saved["dependencies"]
+                    .as_array()
+                    .map(|dependencies| dependencies.contains(&current))
+            })
+            .unwrap_or(false)
+        {
+            return false;
+        }
+    }
     crate::connectors::source_dependencies::observation::ledger_matches(
         observation,
         &source.source_path,
@@ -14835,6 +14858,29 @@ fn source_parent_observation(source: &DiscoveredSourceFile) -> Option<serde_json
     } else {
         None
     }
+}
+
+fn codex_title_dependency_observation(source: &DiscoveredSourceFile) -> Option<serde_json::Value> {
+    crate::connectors::native_title::codex_title_dependency(source)
+        .as_deref()
+        .and_then(source_file_observation)
+}
+
+fn append_stable_title_dependency(
+    source: &DiscoveredSourceFile,
+    before: Option<serde_json::Value>,
+    dependencies: &mut Vec<serde_json::Value>,
+) -> bool {
+    let Some(path) = crate::connectors::native_title::codex_title_dependency(source) else {
+        return true;
+    };
+    if let Some(stamp) =
+        before.filter(|stamp| source_file_observation(&path).as_ref() == Some(stamp))
+    {
+        dependencies.push(stamp);
+        return true;
+    }
+    false
 }
 
 /// Capture the reconstruction dependencies after a source finishes parsing.
@@ -14901,6 +14947,7 @@ fn scan_with_durable_source_boundaries(
     let filtered = std::cell::Cell::new(false);
     let before = std::cell::RefCell::new(None);
     let primary_before = std::cell::RefCell::new(None);
+    let title_before = std::cell::RefCell::new(None);
     // A self-contained parser cannot consult sidecars. Avoid a second full
     // inventory and stat/JSON map solely to prove the absence of dependencies.
     // Unexpected completion sidecars remain unobserved and withhold the marker.
@@ -14948,6 +14995,7 @@ fn scan_with_durable_source_boundaries(
         // an untracked sidecar appearing between discovery and admission.
         *before.borrow_mut() = dependencies_before.parent_for(&source.source_path).cloned();
         *primary_before.borrow_mut() = source_file_observation(&source.source_path);
+        *title_before.borrow_mut() = codex_title_dependency_observation(source);
         let skip = env!("CASS_SOURCE_INGEST_REUSE") == "true"
             && !filtered.get()
             && source_ledger_key(source, &ctx)
@@ -14975,7 +15023,7 @@ fn scan_with_durable_source_boundaries(
         {
             return sender.borrow_mut().flush();
         }
-        let Some((primary, dependencies)) = source_observations_after_scan(
+        let Some((primary, mut dependencies)) = source_observations_after_scan(
             &completion.source,
             &completion.required_sidecars,
             primary_before.borrow().as_ref(),
@@ -14984,6 +15032,13 @@ fn scan_with_durable_source_boundaries(
         ) else {
             return sender.borrow_mut().flush();
         };
+        if !append_stable_title_dependency(
+            &completion.source,
+            title_before.borrow_mut().take(),
+            &mut dependencies,
+        ) {
+            return sender.borrow_mut().flush();
+        }
         let Some(key) = source_ledger_key(&completion.source, &ctx) else {
             return sender.borrow_mut().flush();
         };
@@ -29173,6 +29228,7 @@ fn ingest_batch_detailed_with_source_completion(
             inserted_conversations: batch_outcome.inserted_conversations,
             inserted_messages: batch_outcome.inserted_messages,
             updated_messages: batch_outcome.updated_messages,
+            renamed_conversations: batch_outcome.renamed_conversation_ids.len(),
         },
         quarantined_conversations: 0,
         lexical_update_deferred: batch_outcome.lexical_update_deferred,
@@ -32981,6 +33037,17 @@ fn refresh_watch_root_registrations<W: Watcher>(
         let target = targets.entry(watch_path.to_path_buf()).or_default();
         target.recursive |= !database_file;
         target.sources.insert(root.path.clone());
+        if *kind == ConnectorKind::Codex
+            && let Some(index) = crate::connectors::native_title::codex_index_path(&root.path)
+            && let Some(parent) = index.parent()
+        {
+            // The index may be created or atomically replaced beside sessions/.
+            targets
+                .entry(parent.to_path_buf())
+                .or_default()
+                .sources
+                .insert(root.path.clone());
+        }
     }
     let mut native_targets: BTreeMap<PathBuf, WatchRootTarget> = BTreeMap::new();
     for (path, target) in targets {
@@ -36879,6 +36946,36 @@ fn classify_paths(
         .collect();
 
     for requested in paths {
+        if !prefer_explicit_paths
+            && requested
+                .file_name()
+                .is_some_and(|name| name == "session_index.jsonl")
+        {
+            for (kind, root) in roots {
+                if *kind != ConnectorKind::Codex {
+                    continue;
+                }
+                let Some(index) = crate::connectors::native_title::codex_index_path(&root.path)
+                else {
+                    continue;
+                };
+                if index == requested
+                    || index
+                        .parent()
+                        .and_then(|parent| dunce::canonicalize(parent).ok())
+                        .is_some_and(|parent| parent.join("session_index.jsonl") == requested)
+                {
+                    let key = (
+                        *kind,
+                        root.origin.kind,
+                        root.origin.source_id.clone(),
+                        root.origin.host.clone(),
+                        root.path.clone(),
+                    );
+                    batch_map.insert(key, (root.clone(), None, None));
+                }
+            }
+        }
         let hinted_kind = prefer_explicit_paths
             .then(|| explicit_watch_once_connector_hint(&requested))
             .flatten();
@@ -57815,6 +57912,7 @@ mod tests {
                 inserted_conversations: 1,
                 inserted_messages: 2,
                 updated_messages: 0,
+                renamed_conversations: 0,
             }
         );
         assert_eq!(conversation_count, 1);
@@ -59453,6 +59551,7 @@ mod tests {
                 inserted_conversations: expected_conversations as usize,
                 inserted_messages: expected_messages as usize,
                 updated_messages: 0,
+                renamed_conversations: 0,
             }
         );
         assert_eq!(
@@ -60190,6 +60289,7 @@ mod tests {
                 inserted_conversations: 1,
                 inserted_messages: 1,
                 updated_messages: 0,
+                renamed_conversations: 0,
             },
             "streaming configured scan roots",
         )?;
@@ -60574,6 +60674,7 @@ mod tests {
                 inserted_conversations: 1,
                 inserted_messages: 1,
                 updated_messages: 0,
+                renamed_conversations: 0,
             },
             "batch configured scan roots",
         )?;
@@ -60903,6 +61004,7 @@ mod tests {
                 inserted_conversations: 1,
                 inserted_messages: 2,
                 updated_messages: 0,
+                renamed_conversations: 0,
             }
         );
         assert_eq!(conversation_count, 1);
@@ -78159,10 +78261,17 @@ c.close()
             inserted_conversations: 0,
             inserted_messages: 0,
             updated_messages: 1,
+            renamed_conversations: 0,
         };
 
         assert!(revised_messages.changed());
         assert_eq!(unchanged.accumulate(revised_messages), revised_messages);
+        let renamed = CanonicalMutationCounts {
+            renamed_conversations: 1,
+            ..Default::default()
+        };
+        assert!(renamed.changed());
+        assert_eq!(unchanged.accumulate(renamed), renamed);
         assert!(should_redrive_final_lexical_checkpoint_refresh_after_pre_scan_repair(true, true));
         assert!(
             !should_redrive_final_lexical_checkpoint_refresh_after_pre_scan_repair(true, false)
@@ -78323,6 +78432,7 @@ c.close()
             inserted_conversations: 0,
             inserted_messages: 1,
             updated_messages: 0,
+            renamed_conversations: 0,
         };
 
         assert!(should_skip_noop_final_lexical_checkpoint_refresh(
@@ -78528,6 +78638,7 @@ c.close()
                 inserted_conversations: 1,
                 inserted_messages: 0,
                 updated_messages: 0,
+                renamed_conversations: 0,
             },
             None,
         ));
@@ -79044,6 +79155,7 @@ c.close()
                 inserted_conversations: 1,
                 inserted_messages: 0,
                 updated_messages: 0,
+                renamed_conversations: 0,
             },
             Some(42),
         ));

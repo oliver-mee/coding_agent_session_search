@@ -1,17 +1,18 @@
 //! Scoped title authority; display titles inferred from messages are not edits.
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{File, Metadata};
-use std::io::{BufRead, BufReader};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::source_dependencies::observation::file_observation;
 use super::{NormalizedConversation, parse_timestamp};
 
 pub(crate) const REVISION_KEY: &str = "native_title_revision";
 
 type Titles = HashMap<String, (i64, String)>;
-type TitleIndex = (PathBuf, SystemTime, u64, Titles);
+type TitleIndex = (serde_json::Value, Titles);
 thread_local! {
     static CODEX_TITLES: RefCell<Option<TitleIndex>> = const { RefCell::new(None) };
 }
@@ -28,11 +29,11 @@ fn file_revision(path: &Path) -> Option<i64> {
     millis(path.metadata().ok()?.modified().ok()?)
 }
 
-fn jsonl(file: File) -> impl Iterator<Item = serde_json::Value> {
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
+fn jsonl(file: impl Read) -> impl Iterator<Item = std::io::Result<serde_json::Value>> {
+    BufReader::new(file).lines().filter_map(|line| match line {
+        Ok(line) => serde_json::from_str(&line).ok().map(Ok),
+        Err(error) => Some(Err(error)),
+    })
 }
 
 fn claude(conv: &NormalizedConversation) -> Option<(i64, String)> {
@@ -41,12 +42,23 @@ fn claude(conv: &NormalizedConversation) -> Option<(i64, String)> {
         return None;
     }
     let id = conv.metadata.get("sessionId")?.as_str()?;
-    let revision = file_revision(path)?;
+    let observation = file_observation(path)?;
+    if conv.metadata.get(super::claude_code::REPLAY_METADATA_KEY) != Some(&observation) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let revision = millis(metadata.modified().ok()?)?;
+    let mut owns_session = false;
     let mut custom = None;
     let mut generated = None;
-    for record in jsonl(File::open(path).ok()?) {
+    for record in jsonl(file.take(metadata.len())) {
+        let record = record.ok()?;
         let record_id = record.get("sessionId").and_then(serde_json::Value::as_str);
         match record.get("type").and_then(serde_json::Value::as_str) {
+            Some("user" | "assistant" | "message") if record_id == Some(id) => {
+                owns_session = true;
+            }
             Some("custom-title") if record_id == Some(id) => {
                 if let Some(title) = nonblank(record.get("customTitle")) {
                     custom = Some(title.to_owned());
@@ -62,7 +74,7 @@ fn claude(conv: &NormalizedConversation) -> Option<(i64, String)> {
             _ => {}
         }
     }
-    (file_revision(path)? == revision).then_some(())?;
+    (owns_session && file_observation(path)? == observation).then_some(())?;
     // A generated title appearing later must never take precedence over /rename.
     let authority = i64::from(custom.is_some());
     Some((encode_revision(authority, revision)?, custom.or(generated)?))
@@ -80,12 +92,8 @@ fn encode_revision(authority: i64, revision: i64) -> Option<i64> {
         .then_some(authority * RANGE + revision)
 }
 
-fn index_stamp(metadata: Metadata) -> Option<(SystemTime, u64)> {
-    Some((metadata.modified().ok()?, metadata.len()))
-}
-
 pub(crate) fn codex_index_path(path: &Path) -> Option<PathBuf> {
-    let root = path.ancestors().skip(1).find(|ancestor| {
+    let root = path.ancestors().find(|ancestor| {
         matches!(
             ancestor.file_name().and_then(|s| s.to_str()),
             Some("sessions" | "archived_sessions")
@@ -94,34 +102,56 @@ pub(crate) fn codex_index_path(path: &Path) -> Option<PathBuf> {
     Some(root.parent()?.join("session_index.jsonl"))
 }
 
-fn codex(path: &Path) -> Option<(i64, String)> {
+fn codex_rollout_id(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
-    // A canonical rollout filename ends in the native UUID, whereas the CASS
-    // external ID is deliberately a scoped relative path.
-    let stem = name.strip_prefix("rollout-")?.split('.').next()?;
-    let id = stem.get(stem.len().checked_sub(36)?..)?;
-    if !id.bytes().enumerate().all(|(i, b)| {
-        if matches!(i, 8 | 13 | 18 | 23) {
+    let stem = if franken_agent_detection::connectors::codex::is_compressed_rollout(path) {
+        name.get(..name.len() - ".jsonl.zst".len())?
+    } else {
+        let extension = path.extension()?.to_str()?;
+        if !extension.eq_ignore_ascii_case("jsonl") && !extension.eq_ignore_ascii_case("json") {
+            return None;
+        }
+        path.file_stem()?.to_str()?
+    };
+    let stem = stem.strip_prefix("rollout-")?;
+    let (prefix, id) = stem.split_at_checked(stem.len().checked_sub(36)?)?;
+    if !prefix.is_empty() && !prefix.ends_with('-') {
+        return None;
+    }
+    id.bytes()
+        .enumerate()
+        .all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
             b == b'-'
         } else {
             b.is_ascii_hexdigit()
-        }
-    }) {
-        return None;
-    }
+            }
+        })
+        .then_some(id)
+}
+
+pub(crate) fn codex_title_dependency(source: &super::DiscoveredSourceFile) -> Option<PathBuf> {
+    (source.provider_slug == "codex").then_some(())?;
+    codex_rollout_id(&source.source_path)?;
+    codex_index_path(&source.source_path)
+}
+
+fn codex(path: &Path) -> Option<(i64, String)> {
+    let id = codex_rollout_id(path)?;
     let index = codex_index_path(path)?;
-    let (modified, len) = index_stamp(index.metadata().ok()?)?;
+    let stamp = file_observation(&index)?;
     CODEX_TITLES.with_borrow_mut(|cached| {
         if !cached
             .as_ref()
-            .is_some_and(|(path, ts, size, _)| *path == index && *ts == modified && *size == len)
+            .is_some_and(|(previous, _)| *previous == stamp)
         {
             let mut titles: Titles = HashMap::new();
             for entry in jsonl(File::open(&index).ok()?) {
+                let entry = entry.ok()?;
                 let (Some(id), Some(title), Some(ts)) = (
                     entry.get("id").and_then(serde_json::Value::as_str),
                     nonblank(entry.get("thread_name")),
-                    entry.get("updated_at").and_then(parse_timestamp),
+                    entry.get("updated_at").and_then(parse_timestamp).filter(|ts| *ts > 0),
                 ) else {
                     continue;
                 };
@@ -129,10 +159,10 @@ fn codex(path: &Path) -> Option<(i64, String)> {
                     titles.insert(id.to_owned(), (ts, title.to_owned()));
                 }
             }
-            (index_stamp(index.metadata().ok()?)? == (modified, len)).then_some(())?;
-            *cached = Some((index, modified, len, titles));
+            (file_observation(&index)? == stamp).then_some(())?;
+            *cached = Some((stamp, titles));
         }
-        cached.as_ref()?.3.get(id).cloned()
+        cached.as_ref()?.1.get(id).cloned()
     })
 }
 
@@ -169,6 +199,9 @@ fn database_title(conv: &NormalizedConversation) -> Option<(i64, String)> {
 }
 
 pub(crate) fn enrich(conv: &mut NormalizedConversation) {
+    if let Some(metadata) = conv.metadata.as_object_mut() {
+        metadata.remove(REVISION_KEY);
+    }
     let title = match conv.agent_slug.as_str() {
         "claude_code" => claude(conv),
         "codex" => codex(&conv.source_path),

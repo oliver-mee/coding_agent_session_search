@@ -1,10 +1,11 @@
 //! Claude Code connector.
 //!
-//! The parser lives in `franken_agent_detection`; this wrapper only makes
-//! *detection* agree with the parser's own root resolver (GH #448).
+//! Use the pinned provider parser and observe native sources for replay.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
+use super::source_dependencies::observation::file_observation;
 use anyhow::Result;
 
 use super::{
@@ -81,6 +82,9 @@ pub struct ClaudeCodeConnector {
     inner: franken_agent_detection::connectors::claude_code::ClaudeCodeConnector,
 }
 
+/// Authority for metadata repair during replay of a stable native transcript.
+pub(crate) const REPLAY_METADATA_KEY: &str = "claude_stable_metadata_replay";
+
 impl Default for ClaudeCodeConnector {
     fn default() -> Self {
         Self::new()
@@ -107,8 +111,48 @@ impl Connector for ClaudeCodeConnector {
         hooks: &mut franken_agent_detection::connectors::SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        self.inner
-            .scan_with_source_boundaries(ctx, hooks, on_conversation)
+        let observed = RefCell::new(None);
+        let mut begin = |source: &DiscoveredSourceFile| {
+            let accepted = hooks
+                .should_scan_source
+                .as_mut()
+                .is_none_or(|hook| hook(source));
+            *observed.borrow_mut() = if accepted && source.provider_slug == "claude_code" {
+                file_observation(&source.source_path)
+                    .filter(|stamp| stamp["absent"] != true)
+                    .map(|stamp| (source.source_path.clone(), stamp))
+            } else {
+                None
+            };
+            accepted
+        };
+        let mut complete = |completion: &franken_agent_detection::connectors::SourceCompletion| {
+            hooks
+                .on_source_complete
+                .as_mut()
+                .map_or(Ok(()), |hook| hook(completion))
+        };
+        self.inner.scan_with_source_boundaries(
+            ctx,
+            &mut franken_agent_detection::connectors::SourceScanHooks {
+                should_scan_source: Some(&mut begin),
+                on_source_complete: Some(&mut complete),
+            },
+            &mut |mut conv| {
+                if conv.metadata["source"] == "claude_code"
+                    && conv
+                        .source_path
+                        .extension()
+                        .is_some_and(|ext| ext == "jsonl")
+                    && let Some((path, stamp)) = observed.borrow().as_ref()
+                    && *path == conv.source_path
+                    && file_observation(path).as_ref() == Some(stamp)
+                {
+                    conv.metadata[REPLAY_METADATA_KEY] = stamp.clone();
+                }
+                on_conversation(conv)
+            },
+        )
     }
 
     fn detect(&self) -> DetectionResult {
@@ -120,7 +164,12 @@ impl Connector for ClaudeCodeConnector {
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
-        self.inner.scan(ctx)
+        let mut conversations = Vec::new();
+        self.scan_with_callback(ctx, &mut |conv| {
+            conversations.push(conv);
+            Ok(())
+        })?;
+        Ok(conversations)
     }
 
     fn supports_streaming_scan(&self) -> bool {
@@ -136,7 +185,11 @@ impl Connector for ClaudeCodeConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        self.inner.scan_with_callback(ctx, on_conversation)
+        self.scan_with_source_boundaries(
+            ctx,
+            &mut franken_agent_detection::connectors::SourceScanHooks::default(),
+            on_conversation,
+        )
     }
 }
 

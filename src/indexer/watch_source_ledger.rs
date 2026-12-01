@@ -92,6 +92,7 @@ impl WatchSourceLedger {
         };
         let primary_before = RefCell::new(None);
         let parent_before = RefCell::new(None);
+        let title_before = RefCell::new(None);
         let current_source = RefCell::new(None::<DiscoveredSourceFile>);
         let filtered = Cell::new(false);
         let ledger = RefCell::new(self);
@@ -172,6 +173,7 @@ impl WatchSourceLedger {
             }
             *primary_before.borrow_mut() = source_file_observation(&source.source_path);
             *parent_before.borrow_mut() = dependencies.parent_for(&source.source_path).cloned();
+            *title_before.borrow_mut() = codex_title_dependency_observation(source);
             *current_source.borrow_mut() = Some(source.clone());
             true
         };
@@ -185,7 +187,7 @@ impl WatchSourceLedger {
             let Some(key) = source_ledger_key(&completion.source, &ctx) else {
                 return Ok(());
             };
-            let Some((primary, dependencies)) = source_observations_after_scan(
+            let Some((primary, mut dependencies)) = source_observations_after_scan(
                 &completion.source,
                 &completion.required_sidecars,
                 primary_before.borrow().as_ref(),
@@ -203,6 +205,14 @@ impl WatchSourceLedger {
                 }
                 return Ok(());
             };
+            if !append_stable_title_dependency(
+                &completion.source,
+                title_before.borrow_mut().take(),
+                &mut dependencies,
+            ) {
+                ledger.borrow_mut().unstable_sources = true;
+                return Ok(());
+            }
             let mut observation = ReceiptBuffer::default();
             if serde_json::to_writer(
                 &mut observation,
