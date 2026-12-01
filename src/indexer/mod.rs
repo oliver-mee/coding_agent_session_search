@@ -18754,6 +18754,7 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
         .find_map(|component| match component {
             ".claude" => Some(&["claude"][..]),
             ".codex" => Some(&["codex"][..]),
+            ".hermes" => Some(&["hermes"][..]),
             ".openclaw" => Some(&["openclaw"][..]),
             ".clawdbot" => Some(&["clawdbot"][..]),
             ".kimi" | ".kimi-code" => Some(&["kimi"][..]),
@@ -35426,6 +35427,25 @@ fn opencode_database_in_watch_root(root: &ScanRoot) -> PathBuf {
     }
 }
 
+/// Check the Shelley table signature before handing it an explicit database.
+fn explicit_shelley_has_schema(path: &Path) -> bool {
+    use crate::franken_sync::compat::{ConnectionExt, OpenFlags, RowExt, open_with_flags};
+
+    let Ok(conn) = open_with_flags(
+        path.to_string_lossy().as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return false;
+    };
+    conn.query_row_map(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('migrations', 'conversations', 'messages')",
+        &[],
+        |row| row.get_typed::<i64>(0),
+    )
+    .is_ok_and(|count| count == 3)
+}
+
 /// Database readers take an explicit file root as their database and fail the
 /// whole scan on anything else. So `--watch-once <file>` under a directory root
 /// hands them the file only when it is a SQLite database. An unhinted Codex
@@ -40994,18 +41014,30 @@ fn classify_paths(
                     }
                     _ => p,
                 };
+                let database_root = is_database_watch_root(*kind, root);
                 if prefer_explicit_paths
-                    && !is_database_watch_root(*kind, root)
+                    && !database_root
                     && !explicit_watch_once_file_may_be_database(*kind, source_path)
                 {
                     continue;
                 }
                 let under = |candidate: &PathBuf| {
                     source_path.starts_with(candidate)
-                        || (is_database_watch_root(*kind, root)
+                        || (database_root
                             && database_watch_sidecar_paths(candidate).contains(source_path))
                 };
                 if under(match_root_path) || alternate_root_path.as_ref().is_some_and(under) {
+                    if prefer_explicit_paths
+                        && *kind == ConnectorKind::Shelley
+                        && meta.is_file()
+                        && !explicit_shelley_has_schema(if database_root {
+                            match_root_path
+                        } else {
+                            source_path
+                        })
+                    {
+                        continue;
+                    }
                     // Aliases can make a physical descendant's configured
                     // spelling shorter than its ancestor's (or vice versa).
                     // Compare their resolved coverage, but scan the original
@@ -76120,6 +76152,18 @@ c.close()
         }
     }
 
+    fn create_shelley_watch_database(path: &Path) -> crate::franken_sync::Connection {
+        let conn = crate::franken_sync::Connection::open(path.to_str().unwrap()).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; \
+             CREATE TABLE migrations (migration_name TEXT); \
+             CREATE TABLE conversations (conversation_id TEXT PRIMARY KEY); \
+             CREATE TABLE messages (conversation_id TEXT)",
+        )
+        .unwrap();
+        conn
+    }
+
     #[test]
     fn gh415_shelley_watch_accepts_old_timestamps_and_only_its_database_sidecars() {
         let tmp = TempDir::new().unwrap();
@@ -76132,11 +76176,10 @@ c.close()
         }
         for name in ["shelley.db", "sessions.sqlite3", "history"] {
             let db = tmp.path().join(name);
-            fs::write(&db, b"source database").unwrap();
+            let _writer = create_shelley_watch_database(&db);
             let root = ScanRoot::local(db.clone());
             let roots = vec![(ConnectorKind::Shelley, root.clone())];
             for event in std::iter::once(db.clone()).chain(database_sidecar_paths(&db)) {
-                fs::write(&event, b"database event").unwrap();
                 for explicit in [false, true] {
                     let classified = classify_paths(vec![event.clone()], &roots, explicit);
                     assert_eq!(classified.len(), 1, "{name}: {}", event.display());
@@ -76860,7 +76903,7 @@ c.close()
     }
 
     #[test]
-    fn classify_paths_gives_database_connectors_only_sqlite_watch_once_files() {
+    fn classify_paths_requires_shelley_tables_for_explicit_watch_once_files() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("sessions");
         std::fs::create_dir_all(&root).unwrap();
@@ -76884,10 +76927,34 @@ c.close()
         // An unhinted rollout under a shared root reaches Codex only; Shelley
         // and Devin would open it as their database and fail the run (GH #524).
         assert_eq!(kinds(&rollout, true), vec![ConnectorKind::Codex]);
-        // A SQLite file under the same root still reaches them.
+        // The SQLite header still admits Devin.
         let database_kinds = kinds(&database, true);
-        assert!(database_kinds.contains(&ConnectorKind::Shelley));
+        assert!(!database_kinds.contains(&ConnectorKind::Shelley));
         assert!(database_kinds.contains(&ConnectorKind::Devin));
+
+        let hermes = root.join("state.db");
+        let shelley = root.join("shelley.db");
+        let conn = crate::franken_sync::Connection::open(hermes.to_str().unwrap()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY); \
+             CREATE TABLE messages (session_id TEXT)",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        create_shelley_watch_database(&shelley).close().unwrap();
+        assert!(!kinds(&hermes, true).contains(&ConnectorKind::Shelley));
+        assert!(kinds(&shelley, true).contains(&ConnectorKind::Shelley));
+
+        // For a configured database file, events from a sidecar scan the primary.
+        let sidecar = database_path_with_suffix(&shelley, "-journal");
+        std::fs::write(&sidecar, []).unwrap();
+        let file_roots = [(ConnectorKind::Shelley, ScanRoot::local(shelley.clone()))];
+        let classified = classify_paths(vec![sidecar], &file_roots, true);
+        assert_eq!(classified.len(), 1);
+        assert_eq!(classified[0].1.path, dunce::canonicalize(shelley).unwrap());
+        let file_roots = [(ConnectorKind::Shelley, ScanRoot::local(hermes.clone()))];
+        assert!(classify_paths(vec![hermes], &file_roots, true).is_empty());
+
         // A live watch event keeps scanning the configured root for every kind.
         assert_eq!(kinds(&rollout, false).len(), 3);
     }
@@ -83123,13 +83190,16 @@ c.close()
             )
             .with_mirrored_source_path(path)
         };
-        let cases: [(&str, &[&str]); 24] = [
+        let cases: [(&str, &[&str]); 27] = [
             ("~/.clawdbot/sessions", &["clawdbot"]),
             ("~/.kimi/sessions", &["kimi"]),
             ("~/.kimi-code/sessions", &["kimi"]),
             ("~/.kiro/sessions/cli", &["kiro"]),
             ("~/.claude/projects", &["claude"]),
             ("~/.codex/sessions", &["codex"]),
+            ("~/.hermes", &["hermes"]),
+            ("~/.hermes/state.db", &["hermes"]),
+            (r"C:\Users\u\.hermes\state.db", &["hermes"]),
             ("~/.openclaw", &["openclaw"]),
             ("~/.openclaw/agents", &["openclaw"]),
             ("~/.openclaw/agents/alice/sessions", &["openclaw"]),
@@ -83162,7 +83232,9 @@ c.close()
                 "factory",
                 "gemini",
                 "cline",
+                "hermes",
                 "openclaw",
+                "shelley",
                 "zcode",
             ] {
                 assert_eq!(
@@ -83189,6 +83261,7 @@ c.close()
         // root keep every connector.
         for root in [
             remote("/backups/claude-sessions"),
+            remote("~/.hermes-backup"),
             remote("~/.openclaw-backup/agents"),
             remote("~/agents"),
             remote("~"),
